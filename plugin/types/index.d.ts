@@ -45,8 +45,11 @@ export type Pin =
       url?: string
     }
 
+/** How full the context window of this session is, as the status line reads it. */
+export type Usage = { percent?: number; tokens?: number; window?: number }
+
 declare module 'claude-code' {
   interface PluginState {
-    benkei: { view: Shaped<View>; pin: Shaped<Pin> }
+    benkei: { view: Shaped<View>; pin: Shaped<Pin>; usage: Shaped<Usage> }
   }
 }

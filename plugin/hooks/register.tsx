@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Named, Pin, View } from '../types'
+import type { Named, Pin, Usage, View } from '../types'
 import { decideBash, decideWrite, freePort, listening, parseDeliver, parseDev, readTargetFile, touched, worktreeOf, worktreePlan } from './local'
 import type { TargetFile } from './local'
 
@@ -21,6 +21,20 @@ const PANE = 'benkei'
 const TITLE = 'Benkei'
 const view = atom({ plugin: 'benkei', key: 'view' } as const, { kind: 'none' } as View, { shape: 'view-1' })
 const pin = atom({ plugin: 'benkei', key: 'pin' } as const, { kind: 'none' } as Pin, { shape: 'pin-1' })
+const usage = atom({ plugin: 'benkei', key: 'usage' } as const, {} as Usage, { shape: 'usage-1' })
+
+/** The context window's fill, from `$.session.usage()` or a `session.measure`. */
+async function measure($: EngineInterface, context?: { percent?: number; tokens?: number; window?: number }) {
+  const c = context ?? (await $.session.usage().catch(() => undefined))?.context
+  if (!c) return
+  await update($, usage, (): Usage => ({ percent: c.percent, tokens: c.tokens, window: c.window }))
+}
+
+/** A bar of `width` cells for a percentage. */
+export function bar(percent: number, width = 20): string {
+  const full = Math.max(0, Math.min(width, Math.round((percent / 100) * width)))
+  return '█'.repeat(full) + '░'.repeat(width - full)
+}
 
 const RUNS_BENKEI = /(^|[\s;&|(`$])benkei(\s|$)/
 /** An engine task id, as the executor takes it (contract executor I4): it names the branch `task/<task>`. */
@@ -156,6 +170,7 @@ async function refresh($: EngineInterface) {
   lastView = next
   await update($, view, () => next)
   await refreshPin($)
+  await measure($).catch(() => undefined)
 }
 
 // ── Local work ────────────────────────────────────────────────────────────
@@ -366,6 +381,12 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // The pane shows how full the context is; it only watches.
+  on('session.measure', async ($, e, next) => {
+    void measure($, e.context).catch(() => undefined)
+    return next(e)
+  })
+
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
     return { sections: [...composed.sections, { id: 'benkei:who', text: whoSection(lastView), scope: 'session' as const }] }
@@ -447,25 +468,44 @@ export const register: Register = on => {
     const { Box, Text } = $.ui.resolve(e)
     const v = await read($, view)
     const p = await read($, pin)
+    const u = await read($, usage)
     const row = (label: string, value: string, dim = false) => (
       <Box flexDirection="row">
-        <Text dimColor>{label.padEnd(15)}</Text>
+        <Text dimColor>{label.padEnd(12)}</Text>
         <Text dimColor={dim}>{value}</Text>
       </Box>
     )
+    const card = (title: string, children: RenderChildren, accent?: string) => (
+      <Box flexDirection="column" borderStyle="round" borderColor={accent} borderDimColor={!accent} paddingX={1} marginTop={1}>
+        <Text bold color={accent} dimColor={!accent}>{title}</Text>
+        {children}
+      </Box>
+    )
     const said = (n: Named | undefined, none: string) => (n ? n.name ?? n.id.slice(0, 8) : none)
-    const pinned =
-      p.kind === 'pinned' ? (
-        <Box flexDirection="column">
-          <Text> </Text>
-          {row('Entrega', `${p.key} (${p.mode === 'live' ? 'en vivo' : 'en local'})`)}
-          {row('Estado', p.state ?? '…', !p.state)}
-          {row('Rama', p.branch)}
-          {row('Servidor', p.url ?? 'parado', !p.url)}
+    const fill = u.percent
+    const fillColor = fill === undefined ? undefined : fill >= 85 ? 'red' : fill >= 60 ? 'yellow' : 'green'
+    const context = (
+      <Box flexDirection="column" marginTop={1}>
+        <Box flexDirection="row">
+          <Text dimColor>{'Contexto'.padEnd(12)}</Text>
+          {fill === undefined ? <Text dimColor>sin medir aún</Text> : <Text color={fillColor}>{`${bar(fill)} ${fill}%`}</Text>}
         </Box>
-      ) : null
+        {u.tokens !== undefined && u.window ? <Text dimColor>{`${' '.repeat(12)}${Math.round(u.tokens / 1000)}k de ${Math.round(u.window / 1000)}k tokens`}</Text> : null}
+      </Box>
+    )
+    const pinned =
+      p.kind === 'pinned'
+        ? card('Entrega', (
+            <Box flexDirection="column">
+              {row('Entrega', `${p.key} (${p.mode === 'live' ? 'en vivo' : 'en local'})`)}
+              {row('Estado', p.state ?? '…', !p.state)}
+              {row('Rama', p.branch)}
+              {row('Servidor', p.url ?? 'parado', !p.url)}
+            </Box>
+          ), 'yellow')
+        : null
 
-    if (v.kind === 'none') return <Text dimColor>Asking benkei…</Text>
+    if (v.kind === 'none') return <Box flexDirection="column"><Text dimColor>Asking benkei…</Text>{context}</Box>
     if (v.kind === 'down')
       return (
         <Box flexDirection="column">
@@ -475,25 +515,43 @@ export const register: Register = on => {
           <Text dimColor>¿Está corriendo el servidor? /benkei:panel para volver a mirar</Text>
           <Text dimColor>{v.at}</Text>
           {pinned}
+          {context}
         </Box>
       )
     const who = v.actor.kind === 'external_agent' ? 'agente externo' : v.actor.kind === 'person' ? 'persona' : v.actor.kind
     return (
       <Box flexDirection="column">
         <Text color="green">● Conectado</Text>
-        <Text> </Text>
-        {row('Trabajas como', `${said(v.actor, '?')} (${who})`)}
-        {v.supervisors?.length ? row('Supervisa', v.supervisors.map(p => said(p, '?')).join(', ')) : null}
-        {row('Empresa', said(v.company, '?'))}
-        {row('Departamento', said(v.department, '-'))}
-        {row('Roles', v.roles.length ? v.roles.join(', ') : 'ninguno')}
-        {row('Clave', v.readOnly ? 'sólo lee' : 'lee y escribe')}
-        <Text> </Text>
-        {row('App', v.app ?? 'ninguna', !v.app)}
-        {row('Identidad', said(v.identity, 'ninguna'), !v.identity)}
+        {card('Agente', (
+          <Box flexDirection="column">
+            <Text bold>{`${said(v.actor, '?')} (${who})`}</Text>
+            {v.supervisors?.length ? row('Supervisa', v.supervisors.map(s => said(s, '?')).join(', ')) : null}
+            {row('Clave', v.readOnly ? 'sólo lee' : 'lee y escribe')}
+            {row('Roles', v.roles.length ? v.roles.join(', ') : 'ninguno', !v.roles.length)}
+          </Box>
+        ))}
+        {card('Empresa', (
+          <Box flexDirection="column">
+            <Text bold>{said(v.company, '?')}</Text>
+            {row('Departamento', said(v.department, '-'), !v.department)}
+          </Box>
+        ))}
+        {v.app
+          ? card('▶ App en uso', (
+              <Box flexDirection="column">
+                <Text bold color="cyan">{v.app}</Text>
+                {row('Identidad', said(v.identity, 'ninguna'), !v.identity)}
+              </Box>
+            ), 'cyan')
+          : card('App', (
+              <Box flexDirection="column">
+                <Text dimColor>ninguna · benkei app use &lt;app&gt;</Text>
+                {row('Identidad', said(v.identity, 'ninguna'), !v.identity)}
+              </Box>
+            ))}
         {pinned}
-        <Text> </Text>
-        <Text dimColor>actualizado {v.at}</Text>
+        {context}
+        <Text dimColor>{`actualizado ${v.at}`}</Text>
       </Box>
     )
   })

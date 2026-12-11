@@ -44,6 +44,29 @@ test('the pane names who, the company, the app and the identity', async ($, on) 
   }
 })
 
+test('the app in use gets its own card, and the pane shows how full the context is', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'panel' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200000, tokens: 84000, percent: 42 }, rateLimits: [] } }) as never)
+  on('process.run', (_, e) => {
+    const args = e.argv.slice(1, -1)
+    if (args[0] === 'whoami')
+      return ok({ actor: { id: 'a1', kind: 'external_agent' }, company: 'c1', department: 'd1', roles: ['finance.accountant'], readOnly: false, app: 'finance', names: { agent: 'claude', company: 'Northwind S.L.', department: 'General' }, supervisors: [{ id: 'p1', name: 'Jane Roe' }] })
+    if (args[0] === 'id' && args.length === 2) return fail('benkei: no identity is selected')
+    return fail('unknown')
+  })
+
+  await $.command.run({ command: 'panel', args: '' } as never)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /App en uso/ }))?.text).toBe('▶ App en uso')
+  expect((await ui.find({ type: 'Text', text: /^finance$/ }))?.text).toBe('finance')
+  expect((await ui.find({ type: 'Text', text: /Jane Roe/ }))?.text).toBe('Jane Roe')
+  expect((await ui.find({ type: 'Text', text: /42%/ }))?.text).toBe(`${'█'.repeat(8)}${'░'.repeat(12)} 42%`)
+  expect((await ui.find({ type: 'Text', text: /84k de 200k/ }))).toBeTruthy()
+  await ui.unmount()
+})
+
 test('with the server down the pane says why', async ($, on) => {
   on('command.register', () => ({ value: { command: 'panel' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
