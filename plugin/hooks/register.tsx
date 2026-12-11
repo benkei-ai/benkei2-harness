@@ -116,6 +116,8 @@ let lastView: View = { kind: "none" }
 export function whoSection(v: View): string {
   const lines = [
     "This session works with Benkei through the `benkei` command line (skill benkei). Questions about who the person or the agent is, which company, department, roles or app they work in, are about the Benkei key: answer them with `benkei whoami --json`, never from CLAUDE.md files, the workspace or the account of Claude Code.",
+    "Answer in the language the person writes in (Spanish when they write Spanish), even though the skills, the command line and its output are in English.",
+    "When the person says to work on a task, or you start working on one, first run `benkei task use <key or id>` so the pane shows it as the task in course; when it is closed or the person moves to something else, run `benkei task use --none` (or `task use` the next one).",
   ]
   if (v.kind === "up") {
     const name = (n: { id: string; name?: string }) => n.name ?? n.id

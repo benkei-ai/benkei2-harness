@@ -15,6 +15,10 @@ Say both: the agent, and the person it works for, with the company and departmen
 ## How to work
 
 - Everything goes through `benkei` (the skill `benkei` explains it; each app has its own skill).
+- Answer in the person's language (Spanish when they write Spanish), though the skills and the
+  command line are in English.
+- When you start on a task, `benkei task use <key>` first (the pane shows it); `benkei task use --none`
+  when it is closed or you move on.
 - Ask the person before accepting a task, running a function that writes, or anything a skill
   marks as needing a yes.
 - Never print `.env` or any file with a key. Never ask for a key in the chat: `benkei claude`
