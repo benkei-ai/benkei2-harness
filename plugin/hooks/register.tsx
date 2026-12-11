@@ -1,0 +1,500 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { Named, Pin, View } from '../types'
+import { decideBash, decideWrite, freePort, listening, parseDeliver, parseDev, readTargetFile, touched, worktreeOf, worktreePlan } from './local'
+import type { TargetFile } from './local'
+
+// The pane beside the chat: who `benkei` is working as, in which company, on which
+// identity and with which app. It only runs `benkei` (never reads the credentials file:
+// the key lives there) and refreshes after every Bash call that ran `benkei`.
+//
+// Local work (factory-pipeline §5, piece 7): `/dev <key>` claims a delivery, opens its worktree
+// on `task/<task>` and pins it; `/dev <key> live` also starts the target's dev server on a free
+// port of 7400-7499; `/dev close` stops it and runs the suite; `/deliver <key>` takes the work
+// back to the pipeline. While a delivery is pinned the write guard keeps every write inside its
+// worktree (Edit, Write and NotebookEdit; and, as a railing, what a Bash command's words write),
+// and the pane shows the delivery, its state and the live port. The pin is an atom of `$.state`:
+// it belongs to this session and never reaches another one.
+
+const PANE = 'benkei'
+const TITLE = 'Benkei'
+const view = atom({ plugin: 'benkei', key: 'view' } as const, { kind: 'none' } as View, { shape: 'view-1' })
+const pin = atom({ plugin: 'benkei', key: 'pin' } as const, { kind: 'none' } as Pin, { shape: 'pin-1' })
+
+const RUNS_BENKEI = /(^|[\s;&|(`$])benkei(\s|$)/
+/** An engine task id, as the executor takes it (contract executor I4): it names the branch `task/<task>`. */
+const TASK = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const names = new Map<string, string>()
+
+/** The last view drawn: what the model is told of Benkei at the top of each request. */
+let lastView: View = { kind: "none" }
+
+/**
+ * The section of the system prompt this plugin adds: in a session started by `benkei claude`,
+ * "who am I" and "which company" are questions about the key, answered by `benkei whoami`, not
+ * by the CLAUDE.md files or the account of Claude Code (seen 2026-12-11: Claude answered from the
+ * workspace instead).
+ */
+export function whoSection(v: View): string {
+  const lines = [
+    "This session works with Benkei through the `benkei` command line (skill benkei). Questions about who the person or the agent is, which company, department, roles or app they work in, are about the Benkei key: answer them with `benkei whoami --json`, never from CLAUDE.md files, the workspace or the account of Claude Code.",
+  ]
+  if (v.kind === "up") {
+    const name = (n: { id: string; name?: string }) => n.name ?? n.id
+    lines.push(
+      `Last \`benkei whoami\` (${v.at}): agent ${name(v.actor)} (${v.actor.kind}) of the company ${name(v.company)}${v.department ? `, department ${name(v.department)}` : ""}; roles ${v.roles.join(", ") || "none"}; the key ${v.readOnly ? "only reads" : "reads and writes"}; app in use ${v.app ?? "none"}; selected identity ${v.identity ? name(v.identity) : "none"}. The key belongs to that agent; it acts for, and answers to, ${v.supervisors?.length ? `its supervisor${v.supervisors.length > 1 ? "s" : ""} ${v.supervisors.map(name).join(", ")} (the person at the terminal is one of them)` : "a person who supervises it"}. Say both: the agent, and the person it works for.`,
+    )
+  } else if (v.kind === "down") {
+    lines.push(`\`benkei whoami\` failed last time (${v.reason}): say so, and do not guess the company.`)
+  }
+  return lines.join("\n")
+}
+
+/** The claim is refreshed this often while a delivery is pinned (§5: stale after 4 hours). */
+const HEARTBEAT_MS = 30 * 60 * 1000
+/** A test command or the suite may take this long (the most `$.process.run` allows). */
+const TESTS_MS = 10 * 60 * 1000
+
+/** The dev server of live mode, while it runs: stopping it ends the child. */
+let server: { stop: () => void } | undefined
+
+const clock = () => {
+  const d = new Date()
+  const two = (n: number) => String(n).padStart(2, '0')
+  return `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`
+}
+
+const firstLine = (text: string) => text.trim().split('\n')[0]?.replace(/^benkei:\s*/, '') ?? ''
+
+const bin = 'benkei'
+
+async function run($: EngineInterface, args: string[]) {
+  const ran = await $.process.run([bin, ...args, '--json'], { timeoutMs: 10_000 })
+  if (ran.exitCode !== 0) return { ok: false as const, reason: firstLine(ran.stderr) || `exit ${ran.exitCode}` }
+  try {
+    return { ok: true as const, value: JSON.parse(ran.stdout)?.output }
+  } catch {
+    return { ok: false as const, reason: 'benkei answered something that is not JSON' }
+  }
+}
+
+/** A function of the app `factory`, with the key of the person (`benkei app call`). */
+const factory = ($: EngineInterface, fn: string, args: unknown) =>
+  run($, ['app', 'call', fn, JSON.stringify(args), '--app', 'factory'])
+
+async function git($: EngineInterface, args: string[], cwd?: string, timeoutMs = 60_000) {
+  const ran = await $.process.run(['git', ...args], { cwd, timeoutMs })
+  return { ok: ran.exitCode === 0, out: ran.stdout.trim(), err: firstLine(ran.stderr) || `git exit ${ran.exitCode}` }
+}
+
+/** A command of the target file, run as the executor runs it: `sh -c` in the root of a tree. */
+async function sh($: EngineInterface, command: string, cwd: string) {
+  const ran = await $.process.run(['sh', '-c', command], { cwd, timeoutMs: TESTS_MS })
+  const tail = (ran.stdout + ran.stderr).trim().split('\n').slice(-5).join('\n')
+  return { ok: ran.exitCode === 0, tail }
+}
+
+async function named($: EngineInterface, id: string | undefined): Promise<Named | undefined> {
+  if (!id) return undefined
+  if (!names.has(id)) {
+    const got = await run($, ['id', 'show', id])
+    const name = got.ok ? got.value?.identity?.name : undefined
+    if (typeof name === 'string') names.set(id, name)
+  }
+  return { id, name: names.get(id) }
+}
+
+/** The state of the pinned delivery, as the board says it (`Building · coding`). */
+async function refreshPin($: EngineInterface) {
+  const p = await read($, pin)
+  if (p.kind !== 'pinned') return
+  const got = await factory($, 'deliveries-state', { delivery: p.key })
+  if (!got.ok) return
+  const words = `${got.value?.state ?? '?'} · ${got.value?.substate ?? '?'}${got.value?.blocked ? ' · blocked' : ''}`
+  await update($, pin, (now): Pin => (now.kind === 'pinned' && now.key === p.key ? { ...now, state: words } : now))
+}
+
+async function refresh($: EngineInterface) {
+  let who
+  try {
+    who = await run($, ['whoami'])
+  } catch (error) {
+    const reason = String(error).includes('ENOENT') ? `no ${bin} on the PATH of Claude Code` : String(error)
+    lastView = { kind: 'down', reason, at: clock() }
+    await update($, view, (): View => lastView)
+    return
+  }
+  if (!who.ok) {
+    const reason = who.reason
+    lastView = { kind: 'down', reason, at: clock() }
+    await update($, view, (): View => lastView)
+    return
+  }
+  const w = who.value ?? {}
+  // `whoami --json` already carries the names (cli 2026-12-10): seed the cache, no lookups.
+  const given = w.names ?? {}
+  for (const [id, name] of [[w.actor?.id, given.agent], [w.company, given.company], [w.department, given.department]]) {
+    if (typeof id === 'string' && typeof name === 'string') names.set(id, name)
+  }
+  const sel = await run($, ['id', 'show'])
+  const identity: Named | undefined = sel.ok && sel.value?.identity?.id ? { id: sel.value.identity.id, name: sel.value.identity.name } : undefined
+  if (identity?.name) names.set(identity.id, identity.name)
+  const actor = await named($, w.actor?.id)
+  const next: View = {
+    kind: 'up',
+    at: clock(),
+    actor: { id: actor?.id ?? '?', name: actor?.name, kind: w.actor?.kind ?? '?' },
+    company: (await named($, w.company)) ?? { id: '?' },
+    department: await named($, w.department),
+    roles: Array.isArray(w.roles) ? w.roles.filter((r: unknown): r is string => typeof r === 'string') : [],
+    readOnly: w.readOnly === true,
+    app: typeof w.app === 'string' ? w.app : undefined,
+    identity,
+    supervisors: Array.isArray(w.supervisors) ? w.supervisors.filter((p: any) => typeof p?.id === 'string').map((p: any): Named => ({ id: p.id, name: typeof p.name === 'string' ? p.name : undefined })) : [],
+  }
+  lastView = next
+  await update($, view, () => next)
+  await refreshPin($)
+}
+
+// ── Local work ────────────────────────────────────────────────────────────
+
+/** The target file as it is on the default branch: what the executor reads too (its I5). */
+async function targetFile($: EngineInterface, p: Extract<Pin, { kind: 'pinned' }>): Promise<TargetFile | undefined> {
+  const shown = await git($, ['show', `origin/${p.defaultBranch}:benkei.target.json`], p.worktree)
+  return shown.ok ? readTargetFile(shown.out) : undefined
+}
+
+function stopServer() {
+  server?.stop()
+  server = undefined
+}
+
+/** Starts `dev.command` in the worktree with `PORT` set, on a free port of 7400-7499. */
+async function startServer($: EngineInterface, p: Extract<Pin, { kind: 'pinned' }>): Promise<{ port: number; url: string } | { bad: string }> {
+  const file = await targetFile($, p)
+  if (!file) return { bad: `no valid benkei.target.json on origin/${p.defaultBranch}` }
+  if (!file.dev) return { bad: 'the target file has no `dev` (command and port): live mode cannot start a server' }
+  const ss = await $.process.run(['ss', '-Hltn'], { timeoutMs: 5_000 }).catch(() => undefined)
+  const port = freePort(listening(ss?.stdout ?? ''))
+  if (port === undefined) return { bad: 'no free port in 7400-7499' }
+  stopServer()
+  const child = $.process.spawn({ argv: ['sh', '-c', file.dev.command], cwd: p.worktree, env: { PORT: String(port) } })
+  server = { stop: () => void child.return(undefined as never).catch(() => undefined) }
+  const key = p.key
+  void (async () => {
+    try {
+      for await (const _piece of child) {
+        // The output is the dev server's: it stays out of the transcript.
+      }
+    } catch {
+      // It could not start, or it was stopped.
+    }
+    await update($, pin, (now): Pin => (now.kind === 'pinned' && now.key === key ? { ...now, port: undefined, url: undefined } : now))
+  })().catch(() => undefined)
+  return { port, url: `http://localhost:${port}` }
+}
+
+async function heartbeat($: EngineInterface) {
+  const p = await read($, pin)
+  if (p.kind !== 'pinned') return
+  await factory($, 'deliveries-claim', { delivery: p.key, mode: p.mode, ...(p.port ? { port: p.port } : {}) })
+}
+
+async function devOpen($: EngineInterface, key: string, live: boolean): Promise<string> {
+  const current = await read($, pin)
+  if (current.kind === 'pinned' && current.key !== key) return `${current.key} is pinned in this session. End it first with /dev close.`
+  const mode = live ? 'live' : 'worker'
+  const claimed = await factory($, 'deliveries-claim', { delivery: key, mode })
+  if (!claimed.ok) return `Could not claim ${key}: ${claimed.reason}`
+  const task: unknown = claimed.value?.delivery?.task
+  if (typeof task !== 'string' || !TASK.test(task)) {
+    await factory($, 'deliveries-unclaim', { delivery: key })
+    return `The factory answered the claim of ${key} without a valid task, so there is no branch to work on. The claim was given back; tell the person.`
+  }
+  const target = claimed.value?.target ?? {}
+  const integration: string = target.integrationBranch ?? 'release/next'
+  const defaultBranch: string = target.defaultBranch ?? 'main'
+  const branch = `task/${task}`
+  const top = await git($, ['rev-parse', '--show-toplevel'])
+  if (!top.ok) {
+    await factory($, 'deliveries-unclaim', { delivery: key })
+    return `Not in a git repository: open Claude Code in the folder of ${target.repository ?? 'the target'}. The claim was given back.`
+  }
+  const worktree = worktreeOf(top.out, key)
+  const exists = await git($, ['-C', worktree, 'rev-parse', '--abbrev-ref', 'HEAD'])
+  if (!exists.ok) {
+    await git($, ['fetch', 'origin'], top.out, 120_000)
+    const has = async (ref: string) => (await git($, ['rev-parse', '--verify', '--quiet', ref], top.out)).ok
+    const plan = worktreePlan({
+      worktree,
+      branch,
+      hasLocal: await has(`refs/heads/${branch}`),
+      hasRemote: await has(`refs/remotes/origin/${branch}`),
+      hasIntegration: await has(`refs/remotes/origin/${integration}`),
+      integration,
+      defaultBranch,
+    })
+    const made = await git($, plan.argv.slice(1), top.out)
+    if (!made.ok) {
+      await factory($, 'deliveries-unclaim', { delivery: key })
+      return `Could not make the worktree of ${key} (${made.err}). The claim was given back.`
+    }
+  } else if (exists.out !== branch) {
+    return `${worktree} exists on ${exists.out}, not on ${branch}. Move it away and run /dev ${key} again.`
+  }
+  const pinned: Pin = { kind: 'pinned', key, task, worktree, branch, mode, executor: target.servedBy === 'executor', integration, defaultBranch }
+  await update($, pin, () => pinned)
+  const lines = [
+    `Delivery ${key} is claimed (${mode}) and pinned. Its worktree is ${worktree}, on the branch ${branch}.`,
+    `Write only inside that worktree: the plugin refuses writes elsewhere until /dev close or /deliver ${key}.`,
+    `Read its PRD and SPEC with \`benkei app call deliveries-get '{"delivery":"${key}"}' --json\`; the paths and the tests of each module are in benkei.target.json.`,
+    `Commit there. When the tests are green, /deliver ${key} takes it back to the pipeline.`,
+  ]
+  if (live) {
+    const started = await startServer($, pinned)
+    if ('bad' in started) {
+      lines.push(`The dev server did not start: ${started.bad}.`)
+    } else {
+      await factory($, 'deliveries-claim', { delivery: key, mode, port: started.port })
+      await update($, pin, (now): Pin => (now.kind === 'pinned' ? { ...now, port: started.port, url: started.url } : now))
+      lines.push(`The dev server runs on ${started.url}: open it in Chrome; it reloads as files change.`)
+    }
+  }
+  void refreshPin($).catch(() => undefined)
+  return lines.join('\n')
+}
+
+async function devClose($: EngineInterface, unclaim: boolean): Promise<string> {
+  const p = await read($, pin)
+  if (p.kind !== 'pinned') return 'No delivery is pinned in this session.'
+  stopServer()
+  const lines: string[] = []
+  const file = await targetFile($, p)
+  if (file) {
+    const suite = await sh($, file.suite, p.worktree)
+    lines.push(suite.ok ? 'The suite is green.' : `The suite failed:\n${suite.tail}`)
+  } else {
+    lines.push(`No valid benkei.target.json on origin/${p.defaultBranch}: the tests were not run.`)
+  }
+  if (unclaim) {
+    const given = await factory($, 'deliveries-unclaim', { delivery: p.key })
+    lines.push(given.ok ? `The claim of ${p.key} was given back.` : `The claim could not be given back: ${given.reason}`)
+  } else {
+    lines.push(`The claim of ${p.key} stays; /dev ${p.key} opens it again, /deliver ${p.key} takes it back to the pipeline.`)
+  }
+  await update($, pin, (): Pin => ({ kind: 'none' }))
+  return [`${p.key} is no longer pinned; the worktree ${p.worktree} stays.`, ...lines].join('\n')
+}
+
+async function deliver($: EngineInterface, key: string): Promise<string> {
+  const p = await read($, pin)
+  if (p.kind !== 'pinned' || p.key !== key) return `${key} is not pinned in this session: open it with /dev ${key} first.`
+  const dirty = await git($, ['status', '--porcelain'], p.worktree)
+  if (!dirty.ok || dirty.out !== '') return `The worktree of ${key} has changes that are not committed: commit them (or drop them) first.`
+  const fetched = await git($, ['fetch', 'origin'], p.worktree, 120_000)
+  if (!fetched.ok) return `Could not fetch origin: ${fetched.err}`
+  const file = await targetFile($, p)
+  if (!file) return `No valid benkei.target.json on origin/${p.defaultBranch}: nothing can be checked.`
+  const hasIntegration = (await git($, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${p.integration}`], p.worktree)).ok
+  const base = hasIntegration ? `origin/${p.integration}` : `origin/${p.defaultBranch}`
+  const changed = await git($, ['diff', '--name-only', `${base}...HEAD`], p.worktree)
+  if (!changed.ok) return `Could not compare ${p.branch} with ${base} (${changed.err}); nothing was pushed.`
+  const files = changed.out.split('\n').filter(Boolean)
+  if (files.length === 0) return `${p.branch} has nothing that ${base} does not have: nothing to deliver.`
+  for (const m of touched(files, file.modules)) {
+    const t = await sh($, m.test, p.worktree)
+    if (!t.ok) return `The tests of the module ${m.name} fail; nothing was pushed:\n${t.tail}`
+  }
+  const suite = await sh($, file.suite, p.worktree)
+  if (!suite.ok) return `The suite fails; nothing was pushed:\n${suite.tail}`
+  // Fast-forward only: a push that is not is refused by git, and never forced.
+  const pushed = await git($, ['push', 'origin', `${p.branch}:refs/heads/${p.branch}`], p.worktree, 120_000)
+  if (!pushed.ok) return `Could not push ${p.branch}: ${pushed.err}`
+  let commit = (await git($, ['rev-parse', 'HEAD'], p.worktree)).out
+  if (!p.executor) {
+    // A `local` target: merged --no-ff into the integration branch here, in a worktree of its own.
+    const root = p.worktree.replace(/\/worktrees\/[^/]+$/, '')
+    const temp = worktreeOf(root, `.deliver-${key}`)
+    const made = await git($, ['worktree', 'add', '--detach', temp, base], root)
+    if (!made.ok) return `Pushed ${p.branch}, but could not make a worktree to merge it: ${made.err}`
+    const done = async (text: string) => {
+      await git($, ['worktree', 'remove', '--force', temp], root)
+      return text
+    }
+    const merged = await git($, ['merge', '--no-ff', '--no-edit', '-m', `Merge ${p.branch} (${key})`, p.branch], temp)
+    if (!merged.ok) return done(`Pushed ${p.branch}, but it does not merge into ${p.integration} (${merged.err}): bring ${p.integration} into the branch and deliver again.`)
+    const merge = await sh($, file.suite, temp)
+    if (!merge.ok) return done(`Pushed ${p.branch}, but the suite fails once merged into ${p.integration}:\n${merge.tail}`)
+    const up = await git($, ['push', 'origin', `HEAD:refs/heads/${p.integration}`], temp, 120_000)
+    if (!up.ok) return done(`Pushed ${p.branch}, but could not push ${p.integration}: ${up.err}`)
+    commit = (await git($, ['rev-parse', 'HEAD'], temp)).out
+    await done('')
+  }
+  const said = await factory($, 'deliveries-integrated', { delivery: key, commit })
+  if (!said.ok) return `The code is pushed (${commit.slice(0, 12)}), but the factory refused it: ${said.reason}. Tell the person.`
+  stopServer()
+  await update($, pin, (): Pin => ({ kind: 'none' }))
+  const state = said.value?.state
+  const where = p.executor
+    ? `The executor integrates ${p.branch} into ${p.integration} (job ${said.value?.session?.job ?? '?'}): follow it with sessions-refresh.`
+    : `Merged into ${p.integration} at ${commit.slice(0, 12)}.`
+  return [`${key} is delivered: ${state?.state ?? '?'} · ${state?.substate ?? '?'}.`, where, `The worktree ${p.worktree} stays; it is no longer pinned.`].join('\n')
+}
+
+export const register: Register = on => {
+
+  on('session.start', async ($, e, next) => {
+    // The pane first: a command the engine refuses must not keep it closed.
+    void $.ui.open({ id: PANE, title: TITLE })
+    // Not `benkei`: that name is the plugin's skill (/benkei:benkei); the command is /benkei:panel.
+    const commands = [
+      { name: 'panel', description: 'Open the Benkei pane and refresh it' },
+      { name: 'dev', description: 'Work a delivery here: claim it, open its worktree and pin it', argumentHint: '<key> [live] | close [--unclaim]' },
+      { name: 'deliver', description: 'Take the pinned delivery back to the pipeline: tests, push, integrate', argumentHint: '<key>' },
+    ]
+    for (const command of commands) {
+      try {
+        await $.command.register(command)
+      } catch {
+        // A refused name leaves the rest working.
+      }
+    }
+    void refresh($)
+    $.clock.every(HEARTBEAT_MS, () => void heartbeat($).catch(() => undefined))
+    return next(e)
+  })
+
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    return { sections: [...composed.sections, { id: 'benkei:who', text: whoSection(lastView), scope: 'session' as const }] }
+  })
+
+  on('command.run', { command: 'panel' }, async $ => {
+    await $.ui.open({ id: PANE, title: TITLE })
+    await refresh($)
+    const v = await read($, view)
+    return { text: v.kind === 'down' ? `Benkei pane: not connected (${v.reason}).` : 'Benkei pane refreshed.' }
+  })
+
+  on('command.run', { command: 'dev' }, async ($, e) => {
+    const asked = parseDev(e.args)
+    switch (asked.kind) {
+      case 'bad':
+        return { text: asked.reason }
+      case 'show': {
+        const p = await read($, pin)
+        return { text: p.kind === 'pinned' ? `${p.key} is pinned (${p.mode}) in ${p.worktree}${p.url ? `, live on ${p.url}` : ''}.` : 'No delivery is pinned. /dev <key> works one here.' }
+      }
+      case 'close':
+        return { text: await devClose($, asked.unclaim) }
+      case 'open':
+        return { text: await devOpen($, asked.key, asked.live) }
+    }
+  })
+
+  on('command.run', { command: 'deliver' }, async ($, e) => {
+    const asked = parseDeliver(e.args)
+    if ('bad' in asked) return { text: asked.bad }
+    return { text: await deliver($, asked.key) }
+  })
+
+  // The write guard: with a delivery pinned, a write goes only inside its worktree. It fails
+  // closed: a guard that throws or runs out of time would otherwise let the write through.
+  // Claude Code's own state stays writable, but not its settings nor its hooks (`guardsItself`).
+  on('tool.call', { tool: ['Edit', 'Write', 'NotebookEdit'] }, async ($, e, next) => {
+    const p = await read($, pin)
+    if (p.kind !== 'pinned') return next(e)
+    const home = (await $.env.get('HOME')) ?? ''
+    const input = e as { file_path?: string; notebook_path?: string }
+    const verdict = decideWrite({
+      path: input.file_path ?? input.notebook_path ?? '',
+      cwd: await $.session.cwd(),
+      worktree: p.worktree,
+      key: p.key,
+      alsoAllowed: home ? [`${home}/.claude`, '/tmp'] : ['/tmp'],
+      home: home || undefined,
+    })
+    return verdict.allow ? next(e) : { deny: verdict.reason }
+  }).catch((_$, e, next) => (next.called ? next(e) : { deny: 'The write guard of the plugin benkei failed, so nothing was written. Try again; if it repeats, say the plugin is broken.' }))
+
+  // The railing on Bash (`decideBash`): with a delivery pinned, a command whose words write
+  // outside the worktree is refused. Best effort, not a jail; it fails closed as the write guard.
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const p = await read($, pin)
+    if (p.kind !== 'pinned') return next(e)
+    const home = (await $.env.get('HOME')) ?? ''
+    const verdict = decideBash({
+      command: e.command,
+      cwd: await $.session.cwd(),
+      worktree: p.worktree,
+      key: p.key,
+      alsoAllowed: home ? [`${home}/.claude`, '/tmp'] : ['/tmp'],
+      home: home || undefined,
+    })
+    return verdict.allow ? next(e) : { deny: verdict.reason }
+  }).catch((_$, e, next) => (next.called ? next(e) : { deny: 'The write guard of the plugin benkei failed on this command, so it did not run. Try again; if it repeats, say the plugin is broken.' }))
+
+  // It only watches: whatever fails here, the call goes on as if the hook were not there.
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const ran = await next(e)
+    if (RUNS_BENKEI.test(e.command)) void refresh($).catch(() => undefined)
+    return ran
+  }).catch((_$, e, next) => next(e))
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    const v = await read($, view)
+    const p = await read($, pin)
+    const row = (label: string, value: string, dim = false) => (
+      <Box flexDirection="row">
+        <Text dimColor>{label.padEnd(15)}</Text>
+        <Text dimColor={dim}>{value}</Text>
+      </Box>
+    )
+    const said = (n: Named | undefined, none: string) => (n ? n.name ?? n.id.slice(0, 8) : none)
+    const pinned =
+      p.kind === 'pinned' ? (
+        <Box flexDirection="column">
+          <Text> </Text>
+          {row('Entrega', `${p.key} (${p.mode === 'live' ? 'en vivo' : 'en local'})`)}
+          {row('Estado', p.state ?? '…', !p.state)}
+          {row('Rama', p.branch)}
+          {row('Servidor', p.url ?? 'parado', !p.url)}
+        </Box>
+      ) : null
+
+    if (v.kind === 'none') return <Text dimColor>Asking benkei…</Text>
+    if (v.kind === 'down')
+      return (
+        <Box flexDirection="column">
+          <Text color="red">✗ Sin conexión</Text>
+          <Text>{v.reason}</Text>
+          <Text dimColor> </Text>
+          <Text dimColor>¿Está corriendo el servidor? /benkei:panel para volver a mirar</Text>
+          <Text dimColor>{v.at}</Text>
+          {pinned}
+        </Box>
+      )
+    const who = v.actor.kind === 'external_agent' ? 'agente externo' : v.actor.kind === 'person' ? 'persona' : v.actor.kind
+    return (
+      <Box flexDirection="column">
+        <Text color="green">● Conectado</Text>
+        <Text> </Text>
+        {row('Trabajas como', `${said(v.actor, '?')} (${who})`)}
+        {v.supervisors?.length ? row('Supervisa', v.supervisors.map(p => said(p, '?')).join(', ')) : null}
+        {row('Empresa', said(v.company, '?'))}
+        {row('Departamento', said(v.department, '-'))}
+        {row('Roles', v.roles.length ? v.roles.join(', ') : 'ninguno')}
+        {row('Clave', v.readOnly ? 'sólo lee' : 'lee y escribe')}
+        <Text> </Text>
+        {row('App', v.app ?? 'ninguna', !v.app)}
+        {row('Identidad', said(v.identity, 'ninguna'), !v.identity)}
+        {pinned}
+        <Text> </Text>
+        <Text dimColor>actualizado {v.at}</Text>
+      </Box>
+    )
+  })
+}
