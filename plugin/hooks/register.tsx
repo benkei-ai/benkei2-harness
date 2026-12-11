@@ -30,10 +30,55 @@ async function measure($: EngineInterface, context?: { percent?: number; tokens?
   await update($, usage, (): Usage => ({ percent: c.percent, tokens: c.tokens, window: c.window }))
 }
 
-/** A bar of `width` cells for a percentage. */
-export function bar(percent: number, width = 20): string {
-  const full = Math.max(0, Math.min(width, Math.round((percent / 100) * width)))
-  return '█'.repeat(full) + '░'.repeat(width - full)
+/** How many of `width` cells a percentage fills. */
+export function filled(percent: number, width: number): number {
+  return Math.max(0, Math.min(width, Math.round((percent / 100) * width)))
+}
+
+/** The palette of the pane (truecolor). */
+export const PALETTE = {
+  background: '#14181d',
+  rule: '#262c33',
+  text: '#e6edf3',
+  value: '#c9d1d9',
+  muted: '#6e7681',
+  accent: '#d97757',
+  ok: '#3fb950',
+  warn: '#e3a33a',
+  error: '#f85149',
+  kind: { color: '#b9a7f5', background: '#2a2140' },
+} as const
+
+/** The colour of the context bar: green below 60 %, amber from 60 %, red from 85 %. */
+export function fillColor(percent: number): string {
+  return percent >= 85 ? PALETTE.error : percent >= 60 ? PALETTE.warn : PALETTE.ok
+}
+
+/**
+ * The groups of roles the pane draws, one row each, by the prefix of the role (`finance` in
+ * `finance.accountant`). The one table of prefixes: a prefix it does not name goes to `other`.
+ */
+export const ROLE_GROUPS = [
+  { id: 'tech', prefixes: ['ai', 'factory', 'laboratory'], color: '#79b8ff', background: '#1d2b3a' },
+  { id: 'business', prefixes: ['finance', 'purchasing', 'sales'], color: '#56d4a0', background: '#1c2e26' },
+  { id: 'ops', prefixes: ['inbox', 'transport'], color: '#f0a77b', background: '#33261c' },
+  { id: 'other', prefixes: [], color: '#c9d1d9', background: '#21262d' },
+] as const
+
+export type RoleGroup = (typeof ROLE_GROUPS)[number]
+
+/** The roles grouped as the pane draws them, in the order of `ROLE_GROUPS`; empty groups left out. */
+export function groupRoles(roles: readonly string[]): { group: RoleGroup; roles: string[] }[] {
+  const of = (role: string): RoleGroup => {
+    const prefix = role.split('.')[0] ?? ''
+    return ROLE_GROUPS.find(g => (g.prefixes as readonly string[]).includes(prefix)) ?? ROLE_GROUPS[ROLE_GROUPS.length - 1]!
+  }
+  return ROLE_GROUPS.map(group => ({ group, roles: roles.filter(r => of(r) === group) })).filter(g => g.roles.length > 0)
+}
+
+/** "Empresa › Departamento", or the company alone. */
+export function place(company: string, department?: string): string {
+  return department ? `${company} › ${department}` : company
 }
 
 const RUNS_BENKEI = /(^|[\s;&|(`$])benkei(\s|$)/
@@ -475,91 +520,160 @@ export const register: Register = on => {
     const v = await read($, view)
     const p = await read($, pin)
     const u = await read($, usage)
-    const row = (label: string, value: string, dim = false) => (
+    const C = PALETTE
+    // Every line is sized to the body, so nothing runs past the right edge of the pane.
+    const width = Math.max(10, Math.floor(e.props.bodyColumns ?? 40))
+    const LABEL = 11
+    const rule = <Text color={C.rule} wrap="clip">{'─'.repeat(width)}</Text>
+    const title = (text: string, color: string = C.muted) => <Text color={color} wrap="truncate-end">{text}</Text>
+    /** A labelled row: the label dimmed and the value, cut at the edge rather than spilling. */
+    const row = (label: string, value: RenderChildren, color: string = C.value) => (
       <Box flexDirection="row">
-        <Text dimColor>{label.padEnd(12)}</Text>
-        <Text dimColor={dim}>{value}</Text>
+        <Box width={LABEL} flexShrink={0}><Text color={C.muted}>{label}</Text></Box>
+        <Box flexShrink={1}><Text color={color} wrap="truncate-end">{value}</Text></Box>
       </Box>
     )
-    const card = (title: string, children: RenderChildren, accent?: string) => (
-      <Box flexDirection="column" borderStyle="round" borderColor={accent} borderDimColor={!accent} paddingX={1} marginTop={1}>
-        <Text bold color={accent} dimColor={!accent}>{title}</Text>
-        {children}
+    /** A section under a thin rule; `gap` leaves a blank line between its title and the body. */
+    const section = (children: RenderChildren) => (
+      <Box flexDirection="column">
+        {rule}
+        <Box flexDirection="column" paddingY={1}>{children}</Box>
       </Box>
     )
     const said = (n: Named | undefined, none: string) => (n ? n.name ?? n.id.slice(0, 8) : none)
-    const fill = u.percent
-    const fillColor = fill === undefined ? undefined : fill >= 85 ? 'red' : fill >= 60 ? 'yellow' : 'green'
-    const context = (
-      <Box flexDirection="column" marginTop={1}>
-        <Box flexDirection="row">
-          <Text dimColor>{'Contexto'.padEnd(12)}</Text>
-          {fill === undefined ? <Text dimColor>sin medir aún</Text> : <Text color={fillColor}>{`${bar(fill)} ${fill}%`}</Text>}
+
+    const status =
+      v.kind === 'up'
+        ? <Text color={C.ok}>● conectado</Text>
+        : v.kind === 'down'
+          ? <Text color={C.error}>✗ sin conexión</Text>
+          : <Text color={C.warn}>○ consultando</Text>
+    const where = v.kind === 'up' ? place(said(v.company, '?'), v.department ? said(v.department, '-') : undefined) : v.kind === 'down' ? 'sin datos' : '…'
+    const header = (
+      <Box flexDirection="column" paddingBottom={1}>
+        <Box flexDirection="row" justifyContent="space-between">
+          <Box flexShrink={1}>
+            <Text wrap="truncate-end"><Text color={C.accent}>▌ </Text><Text bold color={C.text}>BENKEI</Text><Text color={C.muted}> · Claude Code</Text></Text>
+          </Box>
+          <Box flexShrink={0} paddingLeft={1}>{status}</Box>
         </Box>
-        {u.tokens !== undefined && u.window ? <Text dimColor>{`${' '.repeat(12)}${Math.round(u.tokens / 1000)}k de ${Math.round(u.window / 1000)}k tokens`}</Text> : null}
+        <Box flexDirection="row" justifyContent="space-between">
+          <Box flexShrink={1}><Text color={C.muted} wrap="truncate-end">{where}</Text></Box>
+          {v.kind === 'none' ? null : <Box flexShrink={0} paddingLeft={1}><Text color={C.muted}>{v.at}</Text></Box>}
+        </Box>
       </Box>
     )
+
+    const fill = u.percent
+    const cells = fill === undefined ? 0 : filled(fill, width)
+    const context = section(
+      <Box flexDirection="column">
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text color={C.muted}>contexto</Text>
+          {fill === undefined ? <Text color={C.muted}>sin medir</Text> : <Text color={fillColor(fill)}>{`${fill}%`}</Text>}
+        </Box>
+        <Text wrap="clip">
+          <Text color={fill === undefined ? C.muted : fillColor(fill)}>{'━'.repeat(cells)}</Text>
+          <Text color={C.rule}>{'━'.repeat(width - cells)}</Text>
+        </Text>
+        {u.tokens !== undefined && u.window ? <Text color={C.muted}>{`${Math.round(u.tokens / 1000)}k de ${Math.round(u.window / 1000)}k tokens`}</Text> : null}
+      </Box>,
+    )
+
     const pinned =
       p.kind === 'pinned'
-        ? card('Entrega', (
+        ? section(
             <Box flexDirection="column">
-              {row('Entrega', `${p.key} (${p.mode === 'live' ? 'en vivo' : 'en local'})`)}
-              {row('Estado', p.state ?? '…', !p.state)}
-              {row('Rama', p.branch)}
-              {row('Servidor', p.url ?? 'parado', !p.url)}
-            </Box>
-          ), 'yellow')
+              {title('ENTREGA', C.warn)}
+              {row('entrega', `${p.key} (${p.mode === 'live' ? 'en vivo' : 'en local'})`, C.warn)}
+              {row('estado', p.state ?? '…', p.state ? C.value : C.muted)}
+              {row('rama', p.branch)}
+              {row('servidor', p.url ?? 'parado', p.url ? C.value : C.muted)}
+            </Box>,
+          )
         : null
 
-    if (v.kind === 'none') return <Box flexDirection="column"><Text dimColor>Asking benkei…</Text>{context}</Box>
-    if (v.kind === 'down')
-      return (
-        <Box flexDirection="column">
-          <Text color="red">✗ Sin conexión</Text>
-          <Text>{v.reason}</Text>
-          <Text dimColor> </Text>
-          <Text dimColor>¿Está corriendo el servidor? /benkei:panel para volver a mirar</Text>
-          <Text dimColor>{v.at}</Text>
-          {pinned}
-          {context}
-        </Box>
-      )
-    const who = v.actor.kind === 'external_agent' ? 'agente externo' : v.actor.kind === 'person' ? 'persona' : v.actor.kind
-    return (
-      <Box flexDirection="column">
-        <Text color="green">● Conectado</Text>
-        {card('Agente', (
-          <Box flexDirection="column">
-            <Text bold>{`${said(v.actor, '?')} (${who})`}</Text>
-            {v.supervisors?.length ? row('Supervisa', v.supervisors.map(s => said(s, '?')).join(', ')) : null}
-            {row('Clave', v.readOnly ? 'sólo lee' : 'lee y escribe')}
-            {row('Roles', v.roles.length ? v.roles.join(', ') : 'ninguno', !v.roles.length)}
-          </Box>
-        ))}
-        {card('Empresa', (
-          <Box flexDirection="column">
-            <Text bold>{said(v.company, '?')}</Text>
-            {row('Departamento', said(v.department, '-'), !v.department)}
-          </Box>
-        ))}
-        {v.app
-          ? card('▶ App en uso', (
-              <Box flexDirection="column">
-                <Text bold color="cyan">{v.app}</Text>
-                {v.pending === undefined ? null : row('Pendientes', v.pending === '0' ? 'ninguna tarea' : `${v.pending} ${v.pending === '1' ? 'tarea' : 'tareas'}`, v.pending === '0')}
-                {row('Identidad', said(v.identity, 'ninguna'), !v.identity)}
-              </Box>
-            ), 'cyan')
-          : card('App', (
-              <Box flexDirection="column">
-                <Text dimColor>ninguna · benkei app use &lt;app&gt;</Text>
-                {row('Identidad', said(v.identity, 'ninguna'), !v.identity)}
-              </Box>
-            ))}
+    const frame = (children: RenderChildren) => (
+      <Box flexDirection="column" width={width} backgroundColor={C.background}>
+        {header}
+        {children}
         {pinned}
         {context}
-        <Text dimColor>{`actualizado ${v.at}`}</Text>
       </Box>
+    )
+
+    if (v.kind === 'none') return frame(section(<Text color={C.muted}>Preguntando a benkei…</Text>))
+    if (v.kind === 'down')
+      return frame(
+        section(
+          <Box flexDirection="column">
+            {title('SIN CONEXIÓN', C.error)}
+            <Text color={C.value}>{v.reason}</Text>
+            <Text color={C.muted}>¿Está corriendo el servidor? /benkei:panel para volver a mirar</Text>
+          </Box>,
+        ),
+      )
+
+    const kind = v.actor.kind === 'external_agent' ? 'externo' : v.actor.kind === 'person' ? 'persona' : v.actor.kind
+    const agent = section(
+      <Box flexDirection="column">
+        {title('AGENTE')}
+        <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+          <Text bold color={C.text}>{said(v.actor, '?')}</Text>
+          <Text color={C.kind.color} backgroundColor={C.kind.background}>{` ${kind} `}</Text>
+        </Box>
+        {v.supervisors?.length ? row('supervisa', v.supervisors.map(s => said(s, '?')).join(', ')) : null}
+        {row('permisos', v.readOnly
+          ? <Text color={C.ok}>lee</Text>
+          : <Text><Text color={C.ok}>lee</Text><Text color={C.muted}> · </Text><Text color={C.warn}>escribe</Text></Text>)}
+      </Box>,
+    )
+
+    const groups = groupRoles(v.roles)
+    const roles = section(
+      <Box flexDirection="column">
+        {title(`ROLES · ${v.roles.length}`)}
+        {groups.length === 0 ? <Text color={C.muted}>ninguno</Text> : null}
+        {groups.map(({ group, roles: some }) => (
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+            {some.map(r => <Text color={group.color} backgroundColor={group.background} wrap="truncate-end">{` ${r} `}</Text>)}
+          </Box>
+        ))}
+      </Box>,
+    )
+
+    const pendingWords = v.pending === undefined ? undefined : v.pending === '0' ? 'ninguna tarea' : `${v.pending} ${v.pending === '1' ? 'tarea' : 'tareas'}`
+    const identity = (inUse: boolean) =>
+      row('identidad', v.identity ? said(v.identity, '?') : inUse ? '⚠ ninguna' : 'ninguna', v.identity ? C.value : inUse ? C.warn : C.muted)
+    // The one accent of the pane: a coral bar down the left of the app in use. The API has no
+    // one-sided border, so the bar is a column of `▎`, one per line of the section.
+    const appLines = 3 + (pendingWords === undefined ? 0 : 1)
+    const app = v.app
+      ? section(
+          <Box flexDirection="row">
+            <Box width={2} flexShrink={0}><Text color={C.accent}>{Array.from({ length: appLines }, () => '▎').join('\n')}</Text></Box>
+            <Box flexDirection="column" flexShrink={1}>
+              {title('APP EN USO')}
+              <Text color={C.accent} wrap="truncate-end">{`▶ ${v.app}`}</Text>
+              {identity(true)}
+              {pendingWords === undefined ? null : row('pendientes', pendingWords, v.pending === '0' ? C.muted : C.value)}
+            </Box>
+          </Box>,
+        )
+      : section(
+          <Box flexDirection="column">
+            {title('APP EN USO')}
+            <Text color={C.muted} wrap="truncate-end">ninguna · benkei app use &lt;app&gt;</Text>
+            {identity(false)}
+          </Box>,
+        )
+
+    return frame(
+      <Box flexDirection="column">
+        {agent}
+        {roles}
+        {app}
+      </Box>,
     )
   })
 }
