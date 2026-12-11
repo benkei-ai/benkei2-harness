@@ -9,8 +9,8 @@ Decision 93. It brings a Benkei 2.0 tenant into any Claude Code session, in any 
   laboratory, customers, health): its functions, which ones need a yes, which ones only a person
   runs, its processes and its error codes. Claude picks the one the person's words call for;
 - **a pane on the right** that shows who `benkei` works as (agent or person), the company, the
-  department, the roles, whether the key writes, the app in use and the selected identity, or why
-  it cannot connect. It refreshes after every Bash call that runs `benkei`; `/benkei:panel` opens and
+  department, whether the key writes, the app in use, the task in course (`benkei task use`) with
+  its state, and the next three pending tasks of the app, or why it cannot connect. It refreshes after every Bash call that runs `benkei`; `/benkei:panel` opens and
   refreshes it.
 - **local work** (factory-pipeline §5): `/dev <key>` claims a delivery, opens `worktrees/<key>` on
   its task branch and pins it for the session (writes outside it are refused, and a Bash command that writes outside is refused as a railing); `/dev <key> live` also starts the

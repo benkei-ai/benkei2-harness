@@ -17,9 +17,35 @@ export type View =
       identity?: Named
       /** The people who answer for the agent (whoami supervisors, cli 2026-12-11). */
       supervisors?: Named[]
-      /** How many pending tasks of the app in use this key lists (tasks I54): `3`, or `50+` past one page. */
-      pending?: string
+      /** The pending tasks of the app in use (tasks I54), the task in course left out; absent without an app. */
+      pending?: Pending
+      /** The task in course (`benkei task use`, read back by `whoami --json`); absent when none is set or it is closed or gone. */
+      task?: Current
     }
+
+/** How the pane colours the task in course: blue, amber or red. */
+export type TaskState = 'running' | 'blocked' | 'waiting' | 'error'
+
+/** The task in course, as the pane shows it. */
+export type Current = {
+  id: string
+  /** The key of the task (`TSK-1042`), or its id when it could not be read. */
+  key: string
+  /** `data.title`; on an error, why it could not be read. */
+  title?: string
+  /** `finance.review-load`. */
+  process?: string
+  state: TaskState
+  /** When the task was created (RFC 3339). */
+  created?: string
+}
+
+/** The pending tasks of the app in use: the keys of the first ones and how many there are. */
+export type Pending = {
+  keys: string[]
+  /** How many there are: `12`, or `50+` past one page. */
+  total: string
+}
 
 /**
  * The delivery this session works locally (`/dev <key>`, factory-pipeline §5): the write guard

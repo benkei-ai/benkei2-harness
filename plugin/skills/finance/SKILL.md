@@ -49,6 +49,7 @@ Writes **inside Benkei only** (say what you will run and wait for a yes, as the 
 | `notification-reply` | `{message, regulations?, instructions?}` | a **draft** reply for a person; cites **only** the `regulations` given (title, article, link); never sends |
 | `reply-answer` | `{id, answer: discard\|sent, note?}` | the person closes a draft; `sent` only records that they sent it themselves |
 | `ledger-set`, `load-start`, `load-step` | see `apps/finance/README.md` | configure the ledger and run the load, one batch at a time |
+| `load-review` | `{}` | opens or closes the `review-load` task so that it says what the load waits for now (app 0.2.0; the load does it by itself, this is for a load that was already there) |
 
 Payroll, advances and the processes (newer versions of the app; if a function below does not exist,
 the installed app is older: say so, do not work around it):
@@ -66,6 +67,16 @@ the installed app is older: say so, do not work around it):
 | `loan-process-advance`, `loan-process`, `loan-processes` | `{key}` / `{key}` / `{open?}` | as above |
 | `payroll-month-start` | `{period}` | the process of a month's payroll |
 | `payroll-month-advance`, `payroll-month`, `payroll-months` | `{key:"payroll-YYYY-MM"}` / same / `{open?}` | as above |
+
+## What is pending: `benkei task list`
+
+"What do I have pending?" is `benkei task list` (the tasks of the app in use). Since app 0.2.0 the
+initial load opens there **one** long task `review-load` for the accountant when it waits for a person:
+key `pending-proposals` ("Revisar 2 proveedores de la carga (fase 1)") while proposals are `pending`, or
+`launch-phase-2` ("Lanzar la fase 2 de la carga") once phase 1 is done and reviewed. Its `data.next` is the
+command to run. The app closes it by itself (the last proposal answered, or phase 2 launched): do not close
+it. If the list is empty but `load-status` shows pending proposals, the installed app is older or the
+load predates it: run `load-review` once.
 
 ## Processes: a task is the process, its subtasks are the steps
 

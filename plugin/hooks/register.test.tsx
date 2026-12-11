@@ -80,7 +80,7 @@ function textOf(node: unknown): string {
   return ''
 }
 
-test('the pane names who, the company, the app and the identity', async ($, on) => {
+test('the pane names who, the company and the app', async ($, on) => {
   on('command.register', () => ({ value: { command: 'panel' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('process.run', (_, e) => {
@@ -104,55 +104,60 @@ test('the pane names who, the company, the app and the identity', async ($, on) 
     expect((await ui.find({ type: 'Text', text: /^claude$/ }))?.text).toBe('claude')
     expect((await ui.find({ type: 'Text', text: /^ externo $/ }))?.props.color).toBe('#b9a7f5')
     expect((await ui.find({ type: 'Text', text: /^▶ factory$/ }))?.props.color).toBe('#d97757')
-    expect((await ui.find({ type: 'Text', text: /Acme/ }))?.text).toBe('Acme S.A.')
     await ui.unmount()
   }
 })
 
-test('the pane is drawn in sections: agent, roles grouped by domain, the app in use and the context', async ($, on) => {
+/** A task of the gate as `task list` and `whoami --json` give it. */
+const task = (id: string, key: string, more: Record<string, unknown> = {}) => ({ id, key, app: 'finance', type: 'conciliacion', status: 'open', created: new Date().toISOString(), ...more })
+
+const WHO = { actor: { id: 'a1', kind: 'external_agent' }, company: 'c1', department: 'd1', roles: ['finance.accountant'], readOnly: false, names: { agent: 'claude', company: 'Northwind S.L.', department: 'General' }, supervisors: [{ id: 'p1', name: 'Jane Roe' }] }
+
+const show = (drawn: string[]) => (globalThis as { console?: { log: (s: string) => void } }).console?.log(`\n${drawn.join('\n')}\n`)
+
+test('the pane is drawn in sections: agent with its app, the task in course, the next pending ones and the context', async ($, on) => {
   on('command.register', () => ({ value: { command: 'panel' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200000, tokens: 84000, percent: 42 }, rateLimits: [] } }) as never)
-  const roles = ['ai.user', 'factory.developer', 'laboratory.technical', 'finance.accountant', 'purchasing.buyer', 'sales.attendant', 'inbox.operator', 'transport.traffic', 'audit.reader']
+  const created = new Date(Date.now() - 7 * 60_000 - 5_000).toISOString()
+  const inCourse = task('t-1', 'TSK-1042', { status: 'claimed', created, data: { title: 'Conciliar extracto bancario noviembre' } })
+  const listed = [inCourse, ...['TSK-1043', 'TSK-1047', 'TSK-1051', 'TSK-1052', 'TSK-1058'].map((key, i) => task(`t-${i + 2}`, key))]
   on('process.run', (_, e) => {
     const args = e.argv.slice(1, -1)
-    if (args[0] === 'whoami')
-      return ok({ actor: { id: 'a1', kind: 'external_agent' }, company: 'c1', department: 'd1', roles, readOnly: false, app: 'finance', names: { agent: 'claude', company: 'Northwind S.L.', department: 'General' }, supervisors: [{ id: 'p1', name: 'Jane Roe' }] })
+    if (args[0] === 'whoami') return ok({ ...WHO, app: 'finance', task: inCourse })
     if (args[0] === 'id' && args.length === 2) return fail('benkei: no identity is selected')
-    if (args[0] === 'task' && args[1] === 'list') return ok({ tasks: [{ id: 't-1', app: 'finance' }, { id: 't-2', app: 'finance' }] })
+    if (args[0] === 'task' && args[1] === 'list' && args.length === 2) return ok({ tasks: listed })
     return fail('unknown')
   })
 
   await $.command.run({ command: 'panel', args: '' } as never)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  for (const title of ['AGENTE', 'ROLES · 9', 'APP EN USO']) expect((await ui.find({ type: 'Text', text: title }))?.text).toBe(title)
+  for (const title of ['AGENTE', 'TAREA EN CURSO', 'PENDIENTES']) expect((await ui.find({ type: 'Text', text: title }))?.text).toBe(title)
+  // Roles and identity are no longer sections.
+  expect(await ui.find({ type: 'Text', text: /^ROLES/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /IDENTIDAD|identidad/ })).toBeUndefined()
 
   expect((await ui.find({ type: 'Text', text: /Jane Roe/ }))?.text).toBe('Jane Roe')
   expect((await ui.find({ type: 'Text', text: /^lee/ }))?.text).toBe('lee · escribe')
-  expect((await ui.find({ type: 'Text', text: /^escribe$/ }))?.props.color).toBe('#e3a33a')
-
-  // One row per domain, and an unknown prefix in a neutral row of its own.
-  const tag = async (role: string) => (await ui.find({ type: 'Text', text: ` ${role} ` }))?.props
-  expect((await tag('ai.user'))?.color).toBe('#79b8ff')
-  expect((await tag('laboratory.technical'))?.backgroundColor).toBe('#1d2b3a')
-  expect((await tag('finance.accountant'))?.color).toBe('#56d4a0')
-  expect((await tag('sales.attendant'))?.backgroundColor).toBe('#1c2e26')
-  expect((await tag('inbox.operator'))?.color).toBe('#f0a77b')
-  expect((await tag('transport.traffic'))?.backgroundColor).toBe('#33261c')
-  expect((await tag('audit.reader'))?.color).toBe('#c9d1d9')
-  const rows = (await ui.findAll({ type: 'Box' })).filter(b => b.props.flexWrap === 'wrap' && b.children.length > 0 && textOf(b.children).includes('.'))
-  expect(rows.map(r => textOf(r.children).trim())).toEqual([
-    'ai.user  factory.developer  laboratory.technical',
-    'finance.accountant  purchasing.buyer  sales.attendant',
-    'inbox.operator  transport.traffic',
-    'audit.reader',
-  ])
-
   expect((await ui.find({ type: 'Text', text: /^▶ finance$/ }))?.props.color).toBe('#d97757')
-  const none = await ui.find({ type: 'Text', text: '⚠ ninguna' })
-  expect(none?.props.color).toBe('#e3a33a')
-  expect((await ui.find({ type: 'Text', text: /tareas$/ }))?.text).toBe('2 tareas')
+
+  // The task in course: its key in bold, a blue pill, its title, its process and when it started.
+  const key = await ui.find({ type: 'Text', text: 'TSK-1042' })
+  expect(key?.props.bold).toBe(true)
+  const pill = await ui.find({ type: 'Text', text: ' ◐ en curso ' })
+  expect(pill?.props.color).toBe('#79b8ff')
+  expect((await ui.find({ type: 'Text', text: /Conciliar/ }))?.text).toBe('Conciliar extracto bancario noviembre')
+  expect((await ui.find({ type: 'Text', text: 'finance.conciliacion' }))?.props.color).toBe('#3fb950')
+  expect((await ui.find({ type: 'Text', text: / · hace 7 min$/ }))).toBeTruthy()
+  // The coral bar runs down the task in course, one mark per line.
+  expect((await ui.find({ type: 'Text', text: /^▎/ }))?.props.color).toBe('#d97757')
+
+  // The next three, by key and in grey; the one in course is not pending; "3 de 5".
+  expect((await ui.find({ type: 'Text', text: '3 de 5' }))?.props.color).toBe('#6e7681')
+  for (const k of ['TSK-1043', 'TSK-1047', 'TSK-1051']) expect((await ui.find({ type: 'Text', text: new RegExp(`${k}$`) }))?.props.color).toBe('#6e7681')
+  expect(await ui.find({ type: 'Text', text: /TSK-1052/ })).toBeUndefined()
+  expect((await ui.findAll({ type: 'Text', text: /TSK-1042/ })).length).toBe(1)
 
   expect((await ui.find({ type: 'Text', text: /^42%$/ }))?.props.color).toBe('#3fb950')
   const bar = await ui.find({ type: 'Text', text: /^━+$/ })
@@ -161,19 +166,21 @@ test('the pane is drawn in sections: agent, roles grouped by domain, the app in 
   expect((await ui.find({ type: 'Text', text: /84k de 200k/ }))?.text).toBe('84k de 200k tokens')
 
   const drawn = draw(await ui.drawn(), 40)
-  ;(globalThis as { console?: { log: (s: string) => void } }).console?.log(`\n${drawn.join('\n')}\n`)
+  show(drawn)
   for (const line of drawn) expect(line.length <= 40, `wider than the pane: «${line}»`).toBe(true)
+  expect(drawn).toContain('▎ TSK-1042                    ◐ en curso')
+  expect(drawn).toContain('1 TSK-1043')
   await ui.unmount()
 })
 
-test('without an app the section stays off, and an unmeasured context is a grey track', async ($, on) => {
+test('without a task the section says so in grey, and without an app there are no pending ones', async ($, on) => {
   on('command.register', () => ({ value: { command: 'panel' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.usage', () => ({ value: { startedAt: 0, rateLimits: [] } }) as never)
   on('process.run', (_, e) => {
     const args = e.argv.slice(1, -1)
-    if (args[0] === 'whoami')
-      return ok({ actor: { id: 'a1', kind: 'external_agent' }, company: 'c1', roles: [], readOnly: true, names: { agent: 'claude', company: 'Northwind S.L.' } })
+    // A task was set, but it is closed or gone: `whoami` says `null`.
+    if (args[0] === 'whoami') return ok({ ...WHO, department: undefined, names: { agent: 'claude', company: 'Northwind S.L.' }, readOnly: true, task: null })
     if (args[0] === 'id' && args.length === 2) return fail('benkei: no identity is selected')
     return fail('unknown')
   })
@@ -182,17 +189,50 @@ test('without an app the section stays off, and an unmeasured context is a grey 
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /Northwind/ }))?.text).toBe('Northwind S.L.')
-  expect((await ui.find({ type: 'Text', text: /benkei app use/ }))?.props.color).toBe('#6e7681')
+  expect((await ui.find({ type: 'Text', text: 'ninguna' }))?.props.color).toBe('#6e7681')
   expect(await ui.find({ type: 'Text', text: /^▶/ })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: '⚠ ninguna' })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: 'ROLES · 0' }))?.text).toBe('ROLES · 0')
+  expect((await ui.find({ type: 'Text', text: 'TAREA EN CURSO' }))).toBeTruthy()
+  expect((await ui.find({ type: 'Text', text: 'sin tarea' }))?.props.color).toBe('#6e7681')
+  expect(await ui.find({ type: 'Text', text: /^▎/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'PENDIENTES' })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /^lee/ }))?.text).toBe('lee')
   expect((await ui.find({ type: 'Text', text: 'sin medir' }))).toBeTruthy()
   const track = await ui.find({ type: 'Text', text: /^━+$/ })
   expect(textOf((track?.children ?? [])[0])).toBe('')
   expect(textOf((track?.children ?? [])[1])).toBe('━'.repeat(40))
+  const drawn = draw(await ui.drawn(), 40)
+  show(drawn)
+  for (const line of drawn) expect(line.length <= 40, `wider than the pane: «${line}»`).toBe(true)
   await ui.unmount()
 })
+
+for (const [name, given, subtasks, pill, color] of [
+  ['an open unblock of the engine: blocked', { status: 'claimed', subtasks: { total: 1, open: 1 } }, [{ id: 's-1', type: 'unblock', engine: true, status: 'open' }], ' ⏸ bloqueada ', '#e3a33a'],
+  ['an open question of the engine: waiting for a person', { status: 'open', subtasks: { total: 2, open: 1 } }, [{ id: 's-1', type: 'question', engine: true, status: 'open' }], ' ⏸ esperando ', '#e3a33a'],
+  ['done and waiting for its effect', { status: 'awaiting_effect' }, [], ' ⏸ esperando ', '#e3a33a'],
+  ['open subtasks of the app: still in course', { status: 'open', subtasks: { total: 3, open: 2 } }, [{ id: 's-1', type: 'unit', status: 'claimed' }], ' ◐ en curso ', '#79b8ff'],
+  ['could not be read: an error', { error: 'FORBIDDEN' }, [], ' ✕ error ', '#f85149'],
+] as const) {
+  test(`the pill of the task in course: ${name}`, async ($, on) => {
+    on('command.register', () => ({ value: { command: 'panel' } }))
+    on('ui.open', () => ({ value: { isPlaced: true } }))
+    on('process.run', (_, e) => {
+      const args = e.argv.slice(1, -1)
+      if (args[0] === 'whoami') return ok({ ...WHO, app: 'finance', task: 'error' in given ? { id: 't-1', ...given } : task('t-1', 'TSK-1042', given) })
+      if (args[0] === 'id' && args.length === 2) return fail('benkei: no identity is selected')
+      if (args[0] === 'task' && args[1] === 'list' && args[2] === '--parent') return ok({ tasks: subtasks })
+      if (args[0] === 'task' && args[1] === 'list') return ok({ tasks: [] })
+      return fail('unknown')
+    })
+    await $.command.run({ command: 'panel', args: '' } as never)
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect((await ui.find({ type: 'Text', text: pill }))?.props.color).toBe(color)
+    if ('error' in given) expect((await ui.find({ type: 'Text', text: /FORBIDDEN/ }))?.props.color).toBe('#f85149')
+    expect((await ui.find({ type: 'Text', text: 'ninguna' }))?.props.color).toBe('#6e7681')
+    for (const line of draw(await ui.drawn(), 40)) expect(line.length <= 40, `wider than the pane: «${line}»`).toBe(true)
+    await ui.unmount()
+  })
+}
 
 test('with the server down the pane says why', async ($, on) => {
   on('command.register', () => ({ value: { command: 'panel' } }))
@@ -230,4 +270,5 @@ test('the system prompt says who the key is, after the pane learned it', async (
   expect(who?.text).toContain('agent claude (external_agent) of the company Northwind S.L., department General')
   expect(who?.text).toContain('selected identity none')
   expect(who?.text).toContain('its supervisor Jane Roe')
+  expect(who?.text).toContain('task in course none')
 })

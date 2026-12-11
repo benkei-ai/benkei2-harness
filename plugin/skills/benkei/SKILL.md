@@ -47,6 +47,8 @@ benkei whoami --json
 - `department` may be missing. `roles` may be empty.
 - `app`: the app in use (`benkei app use <app>`), absent when there is none. What is saved while an
   app is in use belongs to that app.
+- `task`: the task in course (`benkei task use`), as `task show` gives it; `null` when none is set, or the
+  one set is closed or gone; `{ "id", "error" }` when it could not be read.
 - The JSON does **not** say which identity is selected. For that: `benkei id show --json`
   (exit 2 with "no identity is selected" when there is none).
 
@@ -243,6 +245,24 @@ benkei task close <task> --result <result> [--ref …] [--note …] [--challenge
 benkei task release <task> --json
 benkei task cancel <task> --reason "…" --json
 benkei task reopen <task> --reason "…" --json
+```
+
+### The task in course: say which one you are working on
+
+The pane of Claude Code shows the task in course, and the person reads it there. Keep it true:
+
+- **When you start working on a task, set it**: `benkei task use <id|key> --json` (the id, or its key
+  such as `TSK-1042` among the tasks of the app in use). It changes nothing in the task: no claim,
+  no acceptance needed. Do it before the first command of that work.
+- **When you close it, or stop working on it, drop it**: `benkei task use --none --json`. Moving
+  to another task is `task use <other>` directly.
+- It is kept where the app in use is kept (the `.env` of a harness folder, else
+  `~/.config/benkei/credentials.env`, as `BENKEI_TASK`); `benkei whoami --json` gives it back as
+  `task`. A closed or cancelled task cannot be set; a task that closes while set reads as none.
+
+```
+benkei task use <task|key> --json     # the task in course; a key shared by two tasks asks for the id
+benkei task use --none --json         # no task in course
 ```
 
 - A **long task** (`container`, such as a delivery) is never claimed: its subtasks are. It closes

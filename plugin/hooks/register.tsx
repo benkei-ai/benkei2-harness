@@ -1,13 +1,13 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Named, Pin, Usage, View } from '../types'
+import type { Current, Named, Pending, Pin, TaskState, Usage, View } from '../types'
 import { decideBash, decideWrite, freePort, listening, parseDeliver, parseDev, readTargetFile, touched, worktreeOf, worktreePlan } from './local'
 import type { TargetFile } from './local'
 
-// The pane beside the chat: who `benkei` is working as, in which company, on which
-// identity and with which app. It only runs `benkei` (never reads the credentials file:
-// the key lives there) and refreshes after every Bash call that ran `benkei`.
+// The pane beside the chat: who `benkei` is working as, in which company and app, the task in
+// course (`benkei task use`) and the next pending ones. It only runs `benkei` (never reads the
+// credentials file: the key lives there) and refreshes after every Bash call that ran `benkei`.
 //
 // Local work (factory-pipeline §5, piece 7): `/dev <key>` claims a delivery, opens its worktree
 // on `task/<task>` and pins it; `/dev <key> live` also starts the target's dev server on a free
@@ -54,26 +54,44 @@ export function fillColor(percent: number): string {
   return percent >= 85 ? PALETTE.error : percent >= 60 ? PALETTE.warn : PALETTE.ok
 }
 
+/** How many pending tasks the pane names. */
+export const NEXT = 3
+
+/** The pill of each state of the task in course: its words and colours. */
+export const PILLS: Record<TaskState, { text: string; color: string; background: string }> = {
+  running: { text: '◐ en curso', color: '#79b8ff', background: '#1d2b3a' },
+  blocked: { text: '⏸ bloqueada', color: '#e3a33a', background: '#33291a' },
+  waiting: { text: '⏸ esperando', color: '#e3a33a', background: '#33291a' },
+  error: { text: '✕ error', color: '#f85149', background: '#3a1d1d' },
+}
+
+type Subtask = { type?: unknown; engine?: unknown }
+
 /**
- * The groups of roles the pane draws, one row each, by the prefix of the role (`finance` in
- * `finance.accountant`). The one table of prefixes: a prefix it does not name goes to `other`.
+ * The state of a task in course, from its status (contracts/tasks: scheduled, open, claimed,
+ * awaiting_effect) and its open subtasks: waiting for its effect, for its date or for a person
+ * (an open `question` or `action` of the engine) is amber `esperando`; an open `unblock` is
+ * amber `bloqueada`; open or claimed otherwise is blue `en curso`. The contract has no failed
+ * status: red is a task that could not be read.
  */
-export const ROLE_GROUPS = [
-  { id: 'tech', prefixes: ['ai', 'factory', 'laboratory'], color: '#79b8ff', background: '#1d2b3a' },
-  { id: 'business', prefixes: ['finance', 'purchasing', 'sales'], color: '#56d4a0', background: '#1c2e26' },
-  { id: 'ops', prefixes: ['inbox', 'transport'], color: '#f0a77b', background: '#33261c' },
-  { id: 'other', prefixes: [], color: '#c9d1d9', background: '#21262d' },
-] as const
+export function taskState(status: string, open: readonly Subtask[] = []): TaskState {
+  if (status === 'awaiting_effect' || status === 'scheduled') return 'waiting'
+  const engine = (type: string) => open.some(t => t.engine === true && t.type === type)
+  if (engine('unblock')) return 'blocked'
+  if (engine('question') || engine('action')) return 'waiting'
+  return 'running'
+}
 
-export type RoleGroup = (typeof ROLE_GROUPS)[number]
-
-/** The roles grouped as the pane draws them, in the order of `ROLE_GROUPS`; empty groups left out. */
-export function groupRoles(roles: readonly string[]): { group: RoleGroup; roles: string[] }[] {
-  const of = (role: string): RoleGroup => {
-    const prefix = role.split('.')[0] ?? ''
-    return ROLE_GROUPS.find(g => (g.prefixes as readonly string[]).includes(prefix)) ?? ROLE_GROUPS[ROLE_GROUPS.length - 1]!
-  }
-  return ROLE_GROUPS.map(group => ({ group, roles: roles.filter(r => of(r) === group) })).filter(g => g.roles.length > 0)
+/** When a task started, as the pane says it: `10:21` (or `10/12` another day) and `hace 7 min`. */
+export function started(created: string | undefined, now: Date): { at: string; ago: string } | undefined {
+  const then = created ? new Date(created) : undefined
+  if (!then || Number.isNaN(then.getTime())) return undefined
+  const two = (n: number) => String(n).padStart(2, '0')
+  const sameDay = then.toDateString() === now.toDateString()
+  const at = sameDay ? `${two(then.getHours())}:${two(then.getMinutes())}` : `${two(then.getDate())}/${two(then.getMonth() + 1)}`
+  const minutes = Math.max(0, Math.floor((now.getTime() - then.getTime()) / 60_000))
+  const ago = minutes < 60 ? `hace ${minutes} min` : minutes < 24 * 60 ? `hace ${Math.floor(minutes / 60)} h` : `hace ${Math.floor(minutes / (24 * 60))} d`
+  return { at, ago }
 }
 
 /** "Empresa › Departamento", or the company alone. */
@@ -102,7 +120,7 @@ export function whoSection(v: View): string {
   if (v.kind === "up") {
     const name = (n: { id: string; name?: string }) => n.name ?? n.id
     lines.push(
-      `Last \`benkei whoami\` (${v.at}): agent ${name(v.actor)} (${v.actor.kind}) of the company ${name(v.company)}${v.department ? `, department ${name(v.department)}` : ""}; roles ${v.roles.join(", ") || "none"}; the key ${v.readOnly ? "only reads" : "reads and writes"}; app in use ${v.app ?? "none"}; selected identity ${v.identity ? name(v.identity) : "none"}. The key belongs to that agent; it acts for, and answers to, ${v.supervisors?.length ? `its supervisor${v.supervisors.length > 1 ? "s" : ""} ${v.supervisors.map(name).join(", ")} (the person at the terminal is one of them)` : "a person who supervises it"}. Say both: the agent, and the person it works for.`,
+      `Last \`benkei whoami\` (${v.at}): agent ${name(v.actor)} (${v.actor.kind}) of the company ${name(v.company)}${v.department ? `, department ${name(v.department)}` : ""}; roles ${v.roles.join(", ") || "none"}; the key ${v.readOnly ? "only reads" : "reads and writes"}; app in use ${v.app ?? "none"}; task in course ${v.task ? `${v.task.key} (${v.task.state})` : "none"}; selected identity ${v.identity ? name(v.identity) : "none"}. The key belongs to that agent; it acts for, and answers to, ${v.supervisors?.length ? `its supervisor${v.supervisors.length > 1 ? "s" : ""} ${v.supervisors.map(name).join(", ")} (the person at the terminal is one of them)` : "a person who supervises it"}. Say both: the agent, and the person it works for.`,
     )
   } else if (v.kind === "down") {
     lines.push(`\`benkei whoami\` failed last time (${v.reason}): say so, and do not guess the company.`)
@@ -200,11 +218,16 @@ async function refresh($: EngineInterface) {
   const identity: Named | undefined = sel.ok && sel.value?.identity?.id ? { id: sel.value.identity.id, name: sel.value.identity.name } : undefined
   if (identity?.name) names.set(identity.id, identity.name)
   const actor = await named($, w.actor?.id)
-  // The pending tasks of the app in use: `task list` narrows itself to it (tasks I54).
   const app = typeof w.app === 'string' ? w.app : undefined
+  const task = await current($, w.task, app)
+  // The pending tasks of the app in use: `task list` narrows itself to it (tasks I54). One page is
+  // enough to say "50+": the pane names the first ones and counts the rest.
   const tasks = app ? await run($, ['task', 'list']) : undefined
-  // One page is enough to say "50+": the pane counts, it does not list.
-  const pending = tasks?.ok && Array.isArray(tasks.value?.tasks) ? `${tasks.value.tasks.length}${tasks.value.next ? '+' : ''}` : undefined
+  let pending: Pending | undefined
+  if (tasks?.ok && Array.isArray(tasks.value?.tasks)) {
+    const others = (tasks.value.tasks as any[]).filter(t => t && t.id !== task?.id)
+    pending = { keys: others.slice(0, NEXT).map(t => String(t.key ?? t.id ?? '?')), total: `${others.length}${tasks.value.next ? '+' : ''}` }
+  }
   const next: View = {
     kind: 'up',
     at: clock(),
@@ -215,6 +238,7 @@ async function refresh($: EngineInterface) {
     readOnly: w.readOnly === true,
     app,
     pending,
+    task,
     identity,
     supervisors: Array.isArray(w.supervisors) ? w.supervisors.filter((p: any) => typeof p?.id === 'string').map((p: any): Named => ({ id: p.id, name: typeof p.name === 'string' ? p.name : undefined })) : [],
   }
@@ -222,6 +246,32 @@ async function refresh($: EngineInterface) {
   await update($, view, () => next)
   await refreshPin($)
   await measure($).catch(() => undefined)
+}
+
+/**
+ * The task in course from `whoami --json` (its `task`): `null` or absent is none (none set, or
+ * closed or gone); `{ id, error }` could not be read. Open subtasks are looked at only when it has
+ * some, to say whether it is blocked or waits for a person.
+ */
+async function current($: EngineInterface, t: any, app: string | undefined): Promise<Current | undefined> {
+  if (!t || typeof t !== 'object' || typeof t.id !== 'string') return undefined
+  if (typeof t.error === 'string') return { id: t.id, key: t.id, title: `no se pudo leer: ${t.error}`, state: 'error' }
+  let open: Subtask[] = []
+  if (typeof t.subtasks?.open === 'number' && t.subtasks.open > 0) {
+    const listed = await run($, ['task', 'list', '--parent', t.id])
+    if (listed.ok && Array.isArray(listed.value?.tasks)) open = listed.value.tasks
+  }
+  const type = typeof t.type === 'string' ? t.type : undefined
+  const owner = typeof t.app === 'string' ? t.app : app
+  const title = typeof t.data?.title === 'string' && t.data.title.trim() ? t.data.title.trim() : undefined
+  return {
+    id: t.id,
+    key: typeof t.key === 'string' ? t.key : t.id,
+    title,
+    process: type && owner && !type.includes('.') ? `${owner}.${type}` : type,
+    state: taskState(String(t.status ?? ''), open),
+    created: typeof t.created === 'string' ? t.created : undefined,
+  }
 }
 
 // ── Local work ────────────────────────────────────────────────────────────
@@ -584,7 +634,7 @@ export const register: Register = on => {
       p.kind === 'pinned'
         ? section(
             <Box flexDirection="column">
-              {title('ENTREGA', C.warn)}
+              {title('ENTREGA')}
               {row('entrega', `${p.key} (${p.mode === 'live' ? 'en vivo' : 'en local'})`, C.warn)}
               {row('estado', p.state ?? '…', p.state ? C.value : C.muted)}
               {row('rama', p.branch)}
@@ -626,53 +676,67 @@ export const register: Register = on => {
         {row('permisos', v.readOnly
           ? <Text color={C.ok}>lee</Text>
           : <Text><Text color={C.ok}>lee</Text><Text color={C.muted}> · </Text><Text color={C.warn}>escribe</Text></Text>)}
+        {row('app', v.app ? `▶ ${v.app}` : 'ninguna', v.app ? C.accent : C.muted)}
       </Box>,
     )
 
-    const groups = groupRoles(v.roles)
-    const roles = section(
-      <Box flexDirection="column">
-        {title(`ROLES · ${v.roles.length}`)}
-        {groups.length === 0 ? <Text color={C.muted}>ninguno</Text> : null}
-        {groups.map(({ group, roles: some }) => (
-          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
-            {some.map(r => <Text color={group.color} backgroundColor={group.background} wrap="truncate-end">{` ${r} `}</Text>)}
-          </Box>
-        ))}
-      </Box>,
-    )
-
-    const pendingWords = v.pending === undefined ? undefined : v.pending === '0' ? 'ninguna tarea' : `${v.pending} ${v.pending === '1' ? 'tarea' : 'tareas'}`
-    const identity = (inUse: boolean) =>
-      row('identidad', v.identity ? said(v.identity, '?') : inUse ? '⚠ ninguna' : 'ninguna', v.identity ? C.value : inUse ? C.warn : C.muted)
-    // The one accent of the pane: a coral bar down the left of the app in use. The API has no
-    // one-sided border, so the bar is a column of `▎`, one per line of the section.
-    const appLines = 3 + (pendingWords === undefined ? 0 : 1)
-    const app = v.app
-      ? section(
-          <Box flexDirection="row">
-            <Box width={2} flexShrink={0}><Text color={C.accent}>{Array.from({ length: appLines }, () => '▎').join('\n')}</Text></Box>
-            <Box flexDirection="column" flexShrink={1}>
-              {title('APP EN USO')}
-              <Text color={C.accent} wrap="truncate-end">{`▶ ${v.app}`}</Text>
-              {identity(true)}
-              {pendingWords === undefined ? null : row('pendientes', pendingWords, v.pending === '0' ? C.muted : C.value)}
+    // The one accent of the pane: a coral bar down the left of the task in course, what changes
+    // most during a session. The API has no one-sided border, so the bar is a column of `▎`.
+    const t = v.task
+    const when = t ? started(t.created, new Date()) : undefined
+    let task
+    if (t) {
+      const pill = PILLS[t.state]
+      const inner = width - 2
+      const lines = 3 + (t.title ? 1 : 0) + (when ? 1 : 0)
+      task = section(
+        <Box flexDirection="row">
+          <Box width={2} flexShrink={0}><Text color={C.accent}>{Array.from({ length: lines }, () => '▎').join('\n')}</Text></Box>
+          <Box flexDirection="column" width={inner} flexShrink={1}>
+            {title('TAREA EN CURSO')}
+            <Box flexDirection="row" justifyContent="space-between">
+              <Box flexShrink={1}><Text bold color={C.text} wrap="truncate-end">{t.key}</Text></Box>
+              <Box flexShrink={0} paddingLeft={1}><Text color={pill.color} backgroundColor={pill.background}>{` ${pill.text} `}</Text></Box>
             </Box>
-          </Box>,
-        )
-      : section(
+            {t.title ? <Text color={t.state === 'error' ? C.error : C.value} wrap="truncate-end">{t.title}</Text> : null}
+            {row('proceso', t.process ?? '?', C.ok)}
+            {when ? row('iniciada', <Text><Text bold color={C.text}>{when.at}</Text><Text color={C.muted}>{` · ${when.ago}`}</Text></Text>) : null}
+          </Box>
+        </Box>,
+      )
+    } else {
+      task = section(
+        <Box flexDirection="column">
+          {title('TAREA EN CURSO')}
+          <Text color={C.muted}>sin tarea</Text>
+        </Box>,
+      )
+    }
+
+    // The next pending tasks of the app in use, by key; none without an app.
+    const pend = v.pending
+    const shown = pend?.keys.length ?? 0
+    const more = pend ? pend.total.endsWith('+') || Number(pend.total) > shown : false
+    const pending = v.app && pend
+      ? section(
           <Box flexDirection="column">
-            {title('APP EN USO')}
-            <Text color={C.muted} wrap="truncate-end">ninguna · benkei app use &lt;app&gt;</Text>
-            {identity(false)}
+            <Box flexDirection="row" justifyContent="space-between">
+              <Box flexShrink={1}>{title('PENDIENTES')}</Box>
+              {more ? <Box flexShrink={0} paddingLeft={1}><Text color={C.muted}>{`${shown} de ${pend.total}`}</Text></Box> : null}
+            </Box>
+            {shown === 0 ? <Text color={C.muted}>ninguna</Text> : null}
+            {pend.keys.map((key, i) => (
+              <Text color={C.muted} wrap="truncate-end"><Text color={C.rule}>{`${i + 1} `}</Text>{key}</Text>
+            ))}
           </Box>,
         )
+      : null
 
     return frame(
       <Box flexDirection="column">
         {agent}
-        {roles}
-        {app}
+        {task}
+        {pending}
       </Box>,
     )
   })
