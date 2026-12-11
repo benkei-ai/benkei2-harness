@@ -53,6 +53,7 @@ test('the app in use gets its own card, and the pane shows how full the context 
     if (args[0] === 'whoami')
       return ok({ actor: { id: 'a1', kind: 'external_agent' }, company: 'c1', department: 'd1', roles: ['finance.accountant'], readOnly: false, app: 'finance', names: { agent: 'claude', company: 'Northwind S.L.', department: 'General' }, supervisors: [{ id: 'p1', name: 'Jane Roe' }] })
     if (args[0] === 'id' && args.length === 2) return fail('benkei: no identity is selected')
+    if (args[0] === 'task' && args[1] === 'list') return ok({ tasks: [{ id: 't-1', app: 'finance' }, { id: 't-2', app: 'finance' }] })
     return fail('unknown')
   })
 
@@ -60,6 +61,7 @@ test('the app in use gets its own card, and the pane shows how full the context 
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /App en uso/ }))?.text).toBe('▶ App en uso')
+  expect((await ui.find({ type: 'Text', text: /tareas$/ }))?.text).toBe('2 tareas')
   expect((await ui.find({ type: 'Text', text: /^finance$/ }))?.text).toBe('finance')
   expect((await ui.find({ type: 'Text', text: /Jane Roe/ }))?.text).toBe('Jane Roe')
   expect((await ui.find({ type: 'Text', text: /42%/ }))?.text).toBe(`${'█'.repeat(8)}${'░'.repeat(12)} 42%`)

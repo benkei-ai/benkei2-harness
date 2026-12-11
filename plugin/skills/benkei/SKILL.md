@@ -228,9 +228,12 @@ the terminal**:
 - `--accept` without `--yes` asks `y/N` at a terminal; you have none, so it stops with exit 2
   and sends nothing.
 - Without `--accept`, the gate answers `ACCEPTANCE_REQUIRED`.
+- `task list` shows only the tasks of the **app in use** (`benkei app use`), and says how many more there are in other
+  apps; `--all` lists every app, `--app <app>` another one. Every task carries its `app`. When the person asks "what is
+  pending" with an app in use, answer for that app and mention the others only as a count.
 
 ```
-benkei task list --json [--status open --status claimed …] [--type <t>] [--parent <task>]
+benkei task list --json [--status open --status claimed …] [--type <t>] [--parent <task>] [--app <app> | --all]
 benkei task show <task> --json
 benkei task create --type <type> [--unique <key>] [--data '<json object>'] [--origin <id>] [--due <time>] --accept --yes --json
 benkei task sub <parent> --type <type> [same options] --accept --yes --json

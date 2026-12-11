@@ -17,6 +17,8 @@ export type View =
       identity?: Named
       /** The people who answer for the agent (whoami supervisors, cli 2026-12-11). */
       supervisors?: Named[]
+      /** How many pending tasks of the app in use this key lists (tasks I54): `3`, or `50+` past one page. */
+      pending?: string
     }
 
 /**

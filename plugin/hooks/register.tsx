@@ -155,6 +155,11 @@ async function refresh($: EngineInterface) {
   const identity: Named | undefined = sel.ok && sel.value?.identity?.id ? { id: sel.value.identity.id, name: sel.value.identity.name } : undefined
   if (identity?.name) names.set(identity.id, identity.name)
   const actor = await named($, w.actor?.id)
+  // The pending tasks of the app in use: `task list` narrows itself to it (tasks I54).
+  const app = typeof w.app === 'string' ? w.app : undefined
+  const tasks = app ? await run($, ['task', 'list']) : undefined
+  // One page is enough to say "50+": the pane counts, it does not list.
+  const pending = tasks?.ok && Array.isArray(tasks.value?.tasks) ? `${tasks.value.tasks.length}${tasks.value.next ? '+' : ''}` : undefined
   const next: View = {
     kind: 'up',
     at: clock(),
@@ -163,7 +168,8 @@ async function refresh($: EngineInterface) {
     department: await named($, w.department),
     roles: Array.isArray(w.roles) ? w.roles.filter((r: unknown): r is string => typeof r === 'string') : [],
     readOnly: w.readOnly === true,
-    app: typeof w.app === 'string' ? w.app : undefined,
+    app,
+    pending,
     identity,
     supervisors: Array.isArray(w.supervisors) ? w.supervisors.filter((p: any) => typeof p?.id === 'string').map((p: any): Named => ({ id: p.id, name: typeof p.name === 'string' ? p.name : undefined })) : [],
   }
@@ -540,6 +546,7 @@ export const register: Register = on => {
           ? card('▶ App en uso', (
               <Box flexDirection="column">
                 <Text bold color="cyan">{v.app}</Text>
+                {v.pending === undefined ? null : row('Pendientes', v.pending === '0' ? 'ninguna tarea' : `${v.pending} ${v.pending === '1' ? 'tarea' : 'tareas'}`, v.pending === '0')}
                 {row('Identidad', said(v.identity, 'ninguna'), !v.identity)}
               </Box>
             ), 'cyan')
