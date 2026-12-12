@@ -79,8 +79,11 @@ const NOW: Record<string, string> = {
   follow: 'trabajando…', prd: 'te espera: una pregunta', spec: 'preparando la especificación',
   lane: 'te espera: elegir carril', split: 'repartiendo el trabajo', launch: 'lanzando una parte',
   unblock: 'atascada: hay que mirarla', integrate: 'juntando el trabajo', review: 'en revisión',
-  cut: 'te espera: cortar versión', close: 'te espera: cerrarla',
+  cut: 'preparando la versión', close: 'te espera: cerrarla',
 }
+
+/** The questions of the pipeline a person answers from their session (decision 128). */
+const QUESTIONS = new Set(['factory-answer-question', 'factory-decide-finding'])
 
 /**
  * What the factory says of the job a `follow` step follows: the code and integration jobs of the
@@ -133,7 +136,8 @@ export function progressOf(out: any, running?: Running): Progress | undefined {
   const done = Number(d.units?.done ?? 0)
   const yours = waits.length > 0 || (NOW[action] ?? '').startsWith('te espera') || d.blocked === true
   const said = action === 'follow' ? runningNow(step?.session, sub, { done, total }, running) : NOW[action]
-  const now = waits.length > 0 ? 'te espera: una decisión tuya' : said ?? (d.blocked ? 'bloqueada' : undefined)
+  const asks = waits.length > 0 && waits.every(w => QUESTIONS.has(String(w?.type ?? '')))
+  const now = asks ? 'te espera: una pregunta' : waits.length > 0 ? 'te espera: una decisión tuya' : said ?? (d.blocked ? 'bloqueada' : undefined)
   return { phase: PHASES[sub] ?? sub, now, units: total > 0 ? `${done} de ${total}` : undefined, yours }
 }
 
