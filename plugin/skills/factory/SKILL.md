@@ -124,12 +124,13 @@ you never close them and must not try. Say which one is open and who holds it.
 | `development-request` | `factory.owner` | `accepted`, `declined` (an agent never triages it) |
 | `factory-answer-question`, `factory-action`, `factory-unblock`, `factory-decide-finding` | `factory.decider` (a person only: the engine refuses that role to any agent) | `answered`; `done`; `resolved`; `fix`, `wrong`, `intended`, `irrelevant` |
 
-Until people can log in, the person closes one with `bin/as-owner.ts` of the Benkei repository,
-**in a terminal of their own**: it refuses to run inside Claude Code, also with `!`. Never run it;
-write them the line with the task id and the result filled in:
+Until people can log in, the person closes one with the `benkei-ok` command (it runs `bin/as-owner.ts`
+of the Benkei repository) **in a terminal of their own**: it refuses to run inside Claude Code, also
+with `!`. Never run it, and never look for the script: write them the line, complete, with the task
+id and the result filled in:
 
 ```
-bun <benkei repo>/bin/as-owner.ts <task> <result> [--note "..."]
+benkei-ok <task> <result> [--note "..."]
 ```
 
 **2. Person-only functions.** `lane-choose`, `delivery-approve`, `version-cut` and `deploy-prod`
@@ -251,7 +252,7 @@ the answer word for word with `prd-answer`; then wait for the next question the 
 propose title, phase, target and the PRD in a few lines -> after a yes, `deliveries-create` with
 `"target"` and `"accepted": true` -> `deliveries-plan`, or by hand `prd-start` with the request ->
 relay each question of `prd-interview` and pass the answer with `prd-answer` -> `spec-propose` ->
-`lane-ask` and tell the person the owner's task is open, with the `as-owner.ts` line.
+`lane-ask` and tell the person the owner's task is open, with the `benkei-ok` line.
 
 **Code it with the executor.** `subtasks-from-spec` (or `subtasks-create` per module, after a yes on
 title, module and spec) -> `subtasks-spec` -> `subtasks-launch` -> wait for each session as
@@ -261,7 +262,7 @@ all are `done`, `deliveries-integrate` (with a yes), then follow its session the
 **Release.** Start the route, do not call its steps: `benkei routes start factory release --key <target-key> --json`.
 The host advances it by itself (every minute); it opens the cut task for the owner, cuts, follows
 the build, deploys to staging, opens the OK to prod, deploys to prod and promotes `main`. You only
-relay the owner's two person tasks (`as-owner.ts` lines) and wait as *Waiting* says, reporting each
+relay the owner's two person tasks (`benkei-ok` lines) and wait as *Waiting* says, reporting each
 step. By hand (`versions-ask`, `versions-cut`, `deployments-*`, `main-promote`) only if the route
 is stalled and the person says so.
 
@@ -281,7 +282,7 @@ the open task. Say in each answer which delivery you are on and its stage.
 
 ## Never
 
-Close a person-only task or run `as-owner.ts` or `benkei-host`; pass `"accepted": true` without the
+Close a person-only task or run `benkei-ok`, `as-owner.ts` or `benkei-host`; pass `"accepted": true` without the
 person's yes to that write; print or read a secret file (`credentials.env`, anything in the secrets vault);
 run `cargo`, Docker or the host; touch production by hand. Full rules: the skill `benkei` and the
 workspace `CLAUDE.md`.
