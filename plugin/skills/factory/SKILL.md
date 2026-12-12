@@ -73,6 +73,7 @@ Writes **inside Benkei** (say what you will run and wait for a yes, as the base 
 | | `deliveries-build` | `{delivery}` | once the lane is chosen, starts `delivery-build-<lane>` (until the host chains it) |
 | | `deliveries-cancel` | `{delivery, reason?}` | cancels it and its work |
 | | `deliveries-archive` | `{delivery, reason, accepted, replacedBy?}` | only when its core task is gone (`TASK_STILL_THERE` otherwise: cancel) |
+| | `deliveries-close` | `{delivery, accepted}` | closes `delivered` a delivery already in prod (`Done · done`) whose task is still open: the release runs as the app's agent, which may not close it; the next step says `close` (`NOT_DELIVERED` before prod) |
 | PRD and spec | `prd-start` | `{delivery, request?}` | the PRD interview (an executor job), with the request in the person's words |
 | | `prd-answer` | `{delivery, answer}` | the person's answer to the open question; pass it word for word |
 | | `spec-propose` | `{delivery}` | the light spec: units by module, points, proposed lane |
@@ -233,11 +234,16 @@ D=CTX-7; for i in $(seq 1 36); do
 ```
 
 Between steps, wait on the whole delivery: end when `deliveries-next-step` changes its `now`,
-`waiting` or substate:
+`waiting` or substate. `deliveries-next-step` only reads: a finished job is picked up only when
+someone calls `sessions-refresh`. The build route does that every minute, so **once the lane is
+chosen, always start it with `deliveries-build`** (the host does not chain it yet); never launch
+units by hand without a route, or nothing follows their jobs. If no route runs, the loop below
+refreshes the session itself when the step is `follow`:
 
 ```bash
 D=CTX-7; s(){ benkei app call --app factory deliveries-next-step "{\"delivery\":\"$D\"}" --json | jq -c '.output | [.deliveries[0].substate, .deliveries[0].units, [.now[]?.action], .waiting, .deliveries[0].waiting]'; }
-a=$(s); for i in $(seq 1 36); do sleep 15; b=$(s); [ "$a" != "$b" ] && break; done; echo "$b"
+f(){ benkei app call --app factory deliveries-next-step "{\"delivery\":\"$D\"}" --json | jq -r '.output.now[]? | select(.action=="follow") | .session // empty' | while read -r x; do benkei app call --app factory sessions-refresh "{\"session\":\"$x\"}" --json >/dev/null; done; }
+a=$(s); for i in $(seq 1 36); do sleep 15; f; b=$(s); [ "$a" != "$b" ] && break; done; echo "$b"
 ```
 
 The same shape for the rest: a session until
@@ -252,7 +258,8 @@ the answer word for word with `prd-answer`; then wait for the next question the 
 propose title, phase, target and the PRD in a few lines -> after a yes, `deliveries-create` with
 `"target"` and `"accepted": true` -> `deliveries-plan`, or by hand `prd-start` with the request ->
 relay each question of `prd-interview` and pass the answer with `prd-answer` -> `spec-propose` ->
-`lane-ask` and tell the person the owner's task is open, with the `benkei-ok` line.
+`lane-ask` and tell the person the owner's task is open, with the `benkei-ok` line. Once they
+close it, `deliveries-build` (it specifies, launches and follows every unit by itself).
 
 **Code it with the executor.** `subtasks-from-spec` (or `subtasks-create` per module, after a yes on
 title, module and spec) -> `subtasks-spec` -> `subtasks-launch` -> wait for each session as

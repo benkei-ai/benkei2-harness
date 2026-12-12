@@ -79,20 +79,62 @@ const NOW: Record<string, string> = {
   follow: 'trabajando…', prd: 'te espera: una pregunta', spec: 'preparando la especificación',
   lane: 'te espera: elegir carril', split: 'repartiendo el trabajo', launch: 'lanzando una parte',
   unblock: 'atascada: hay que mirarla', integrate: 'juntando el trabajo', review: 'en revisión',
-  cut: 'te espera: cortar versión',
+  cut: 'te espera: cortar versión', close: 'te espera: cerrarla',
 }
 
-/** The progress of a delivery from `deliveries-next-step` (its first delivery, `now` and `waiting`). */
-export function progressOf(out: any): Progress | undefined {
+/**
+ * What the factory says of the job a `follow` step follows: the code and integration jobs of the
+ * delivery (`sessions-list`, its `sessions`) and its units (`subtasks-list`, its `subtasks`, for
+ * their `number`). The PRD, spec and review jobs are not listed there.
+ */
+export type Running = { sessions?: unknown; units?: unknown }
+
+const list = (value: unknown): any[] => (Array.isArray(value) ? value : [])
+
+/**
+ * What a `follow` step is running, in plain words. A job of `sessions-list` is a code job (its
+ * executor phase: `red` writes the tests, `judging` checks them) or the integration (`delivery`).
+ * Any other is a PRD, spec or review job, told by the substate of the delivery.
+ */
+export function runningNow(session: unknown, substate: string, units: { done: number; total: number }, running: Running = {}): string {
+  // Without the session, or without the jobs to look it up in, say no more than that it works.
+  if (typeof session !== 'string' || !Array.isArray(running.sessions)) return NOW.follow!
+  const job = list(running.sessions).find(s => s?.id === session)
+  if (job) {
+    if (job.class === 'delivery') return 'juntando el trabajo'
+    const unit = list(running.units).find(u => u?.id === job.subtask)
+    const part = typeof unit?.number === 'number' ? `la parte ${unit.number}` : typeof job.module === 'string' ? job.module : 'una parte'
+    const phase = String(job.phase ?? '')
+    if (phase === 'red') return `pruebas de ${part}`
+    if (phase === 'judging') return `revisando ${part}`
+    if (phase === 'preparing') return `preparando ${part}`
+    return `programando ${part}`
+  }
+  if (substate === 'idea' || substate === 'prd') return 'entrevista (PRD)'
+  if (substate === 'spec') return 'especificando'
+  if (substate === 'changes') return 'preparando los cambios'
+  if (substate === 'review' || (units.total > 0 && units.done === units.total)) return 'revisando'
+  if (substate === 'accepted' || substate === 'coding') return 'especificando una parte'
+  return NOW.follow!
+}
+
+/**
+ * The progress of a delivery from `deliveries-next-step` (its first delivery, `now` and `waiting`);
+ * for a `follow` step, what runs (`running`, read apart).
+ */
+export function progressOf(out: any, running?: Running): Progress | undefined {
   const d = Array.isArray(out?.deliveries) ? out.deliveries[0] : undefined
   if (!d || typeof d !== 'object') return undefined
   const sub = String(d.substate ?? d.stage ?? '')
-  const action = Array.isArray(out.now) && out.now[0] ? String(out.now[0].action ?? '') : ''
+  const step = Array.isArray(out.now) && out.now[0] ? out.now[0] : undefined
+  const action = step ? String(step.action ?? '') : ''
   const waits = [...(Array.isArray(d.waiting) ? d.waiting : []), ...(Array.isArray(out.waiting) ? out.waiting : [])]
   const total = Number(d.units?.total ?? 0)
+  const done = Number(d.units?.done ?? 0)
   const yours = waits.length > 0 || (NOW[action] ?? '').startsWith('te espera') || d.blocked === true
-  const now = waits.length > 0 ? 'te espera: una decisión tuya' : NOW[action] ?? (d.blocked ? 'bloqueada' : undefined)
-  return { phase: PHASES[sub] ?? sub, now, units: total > 0 ? `${Number(d.units?.done ?? 0)} de ${total}` : undefined, yours }
+  const said = action === 'follow' ? runningNow(step?.session, sub, { done, total }, running) : NOW[action]
+  const now = waits.length > 0 ? 'te espera: una decisión tuya' : said ?? (d.blocked ? 'bloqueada' : undefined)
+  return { phase: PHASES[sub] ?? sub, now, units: total > 0 ? `${done} de ${total}` : undefined, yours }
 }
 
 /**
@@ -192,6 +234,22 @@ async function run($: EngineInterface, args: string[]) {
 /** A function of the app `factory`, with the key of the person (`benkei app call`). */
 const factory = ($: EngineInterface, fn: string, args: unknown) =>
   run($, ['app', 'call', fn, JSON.stringify(args), '--app', 'factory'])
+
+/**
+ * For a `follow` step, the jobs of the delivery and, for a code job, its units: read only then.
+ * What cannot be read is left out, and the pane says less.
+ */
+async function runningOf($: EngineInterface, delivery: string, out: any): Promise<Running | undefined> {
+  const step = Array.isArray(out?.now) ? out.now[0] : undefined
+  if (step?.action !== 'follow' || typeof step.session !== 'string') return undefined
+  const jobs = await factory($, 'sessions-list', { delivery })
+  if (!jobs.ok) return undefined
+  const sessions = list(jobs.value?.sessions)
+  const job = sessions.find(s => s?.id === step.session)
+  if (job?.class !== 'code') return { sessions }
+  const units = await factory($, 'subtasks-list', { delivery })
+  return { sessions, units: units.ok ? units.value?.subtasks : undefined }
+}
 
 async function git($: EngineInterface, args: string[], cwd?: string, timeoutMs = 60_000) {
   const ran = await $.process.run(['git', ...args], { cwd, timeoutMs })
@@ -301,7 +359,7 @@ async function current($: EngineInterface, t: any, app: string | undefined): Pro
   let progress: Progress | undefined
   if (type === 'factory-delivery' && typeof t.key === 'string') {
     const step = await factory($, 'deliveries-next-step', { delivery: t.key })
-    if (step.ok) progress = progressOf(step.value)
+    if (step.ok) progress = progressOf(step.value, await runningOf($, t.key, step.value))
   }
   return {
     id: t.id,
