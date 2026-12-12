@@ -38,6 +38,20 @@ export type Current = {
   state: TaskState
   /** When the task was created (RFC 3339). */
   created?: string
+  /** A factory delivery: where it is and what happens now, in plain words. */
+  progress?: Progress
+}
+
+/** How a factory delivery goes, as the pane says it. */
+export type Progress = {
+  /** `programando`, `en staging`… */
+  phase: string
+  /** What happens now: `trabajando`, `te espera: elegir carril`… */
+  now?: string
+  /** `1 de 3`, when it has units. */
+  units?: string
+  /** Something waits for the person. */
+  yours: boolean
 }
 
 /** The pending tasks of the app in use: the keys of the first ones and how many there are. */

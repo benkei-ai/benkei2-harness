@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Current, Named, Pending, Pin, TaskState, Usage, View } from '../types'
+import type { Current, Named, Pending, Pin, Progress, TaskState, Usage, View } from '../types'
 import { decideBash, decideWrite, freePort, listening, parseDeliver, parseDev, readTargetFile, touched, worktreeOf, worktreePlan } from './local'
 import type { TargetFile } from './local'
 
@@ -67,6 +67,34 @@ export const PILLS: Record<TaskState, { text: string; color: string; background:
 
 type Subtask = { type?: unknown; engine?: unknown }
 
+/** The substates of a factory delivery, in plain words. */
+const PHASES: Record<string, string> = {
+  idea: 'idea', prd: 'entrevista', spec: 'especificación', accepted: 'aceptada',
+  coding: 'programando', review: 'en revisión', integrated: 'integrada',
+  'on-staging': 'en staging', changes: 'con cambios', approved: 'aprobada', done: 'terminada',
+}
+
+/** What the next step of a delivery means for the person. */
+const NOW: Record<string, string> = {
+  follow: 'trabajando…', prd: 'te espera: una pregunta', spec: 'preparando la especificación',
+  lane: 'te espera: elegir carril', split: 'repartiendo el trabajo', launch: 'lanzando una parte',
+  unblock: 'atascada: hay que mirarla', integrate: 'juntando el trabajo', review: 'en revisión',
+  cut: 'te espera: cortar versión',
+}
+
+/** The progress of a delivery from `deliveries-next-step` (its first delivery, `now` and `waiting`). */
+export function progressOf(out: any): Progress | undefined {
+  const d = Array.isArray(out?.deliveries) ? out.deliveries[0] : undefined
+  if (!d || typeof d !== 'object') return undefined
+  const sub = String(d.substate ?? d.stage ?? '')
+  const action = Array.isArray(out.now) && out.now[0] ? String(out.now[0].action ?? '') : ''
+  const waits = [...(Array.isArray(d.waiting) ? d.waiting : []), ...(Array.isArray(out.waiting) ? out.waiting : [])]
+  const total = Number(d.units?.total ?? 0)
+  const yours = waits.length > 0 || (NOW[action] ?? '').startsWith('te espera') || d.blocked === true
+  const now = waits.length > 0 ? 'te espera: una decisión tuya' : NOW[action] ?? (d.blocked ? 'bloqueada' : undefined)
+  return { phase: PHASES[sub] ?? sub, now, units: total > 0 ? `${Number(d.units?.done ?? 0)} de ${total}` : undefined, yours }
+}
+
 /**
  * The state of a task in course, from its status (contracts/tasks: scheduled, open, claimed,
  * awaiting_effect) and its open subtasks: waiting for its effect, for its date or for a person
@@ -129,6 +157,9 @@ export function whoSection(v: View): string {
   }
   return lines.join("\n")
 }
+
+/** How often the pane reads again while a task is in course. */
+const FOLLOW_MS = 20 * 1000
 
 /** The claim is refreshed this often while a delivery is pinned (§5: stale after 4 hours). */
 const HEARTBEAT_MS = 30 * 60 * 1000
@@ -266,13 +297,20 @@ async function current($: EngineInterface, t: any, app: string | undefined): Pro
   const type = typeof t.type === 'string' ? t.type : undefined
   const owner = typeof t.app === 'string' ? t.app : app
   const title = typeof t.data?.title === 'string' && t.data.title.trim() ? t.data.title.trim() : undefined
+  // A factory delivery says where it is: read from the factory, the same key.
+  let progress: Progress | undefined
+  if (type === 'factory-delivery' && typeof t.key === 'string') {
+    const step = await factory($, 'deliveries-next-step', { delivery: t.key })
+    if (step.ok) progress = progressOf(step.value)
+  }
   return {
     id: t.id,
     key: typeof t.key === 'string' ? t.key : t.id,
     title,
     process: type && owner && !type.includes('.') ? `${owner}.${type}` : type,
-    state: taskState(String(t.status ?? ''), open),
+    state: progress?.yours ? 'waiting' : taskState(String(t.status ?? ''), open),
     created: typeof t.created === 'string' ? t.created : undefined,
+    progress,
   }
 }
 
@@ -481,6 +519,8 @@ export const register: Register = on => {
     }
     void refresh($)
     $.clock.every(HEARTBEAT_MS, () => void heartbeat($).catch(() => undefined))
+    // While a task is in course the pane follows it by itself: no need to run `benkei` to see it move.
+    $.clock.every(FOLLOW_MS, () => { if (lastView.kind === 'up' && lastView.task) void refresh($).catch(() => undefined) })
     return next(e)
   })
 
@@ -690,7 +730,8 @@ export const register: Register = on => {
     if (t) {
       const pill = PILLS[t.state]
       const inner = width - 2
-      const lines = 3 + (t.title ? 1 : 0) + (when ? 1 : 0)
+      const p = t.progress
+      const lines = 3 + (t.title ? 1 : 0) + (when ? 1 : 0) + (p ? 1 + (p.now ? 1 : 0) + (p.units ? 1 : 0) : 0)
       task = section(
         <Box flexDirection="row">
           <Box width={2} flexShrink={0}><Text color={C.accent}>{Array.from({ length: lines }, () => '▎').join('\n')}</Text></Box>
@@ -702,6 +743,9 @@ export const register: Register = on => {
             </Box>
             {t.title ? <Text color={t.state === 'error' ? C.error : C.value} wrap="truncate-end">{t.title}</Text> : null}
             {row('proceso', t.process ?? '?', C.ok)}
+            {p ? row('fase', p.phase, C.value) : null}
+            {p?.now ? row('ahora', p.now, p.yours ? '#e3a33a' : C.ok) : null}
+            {p?.units ? row('partes', p.units, C.value) : null}
             {when ? row('iniciada', <Text><Text bold color={C.text}>{when.at}</Text><Text color={C.muted}>{` · ${when.ago}`}</Text></Text>) : null}
           </Box>
         </Box>,

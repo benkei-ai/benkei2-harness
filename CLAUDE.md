@@ -20,8 +20,9 @@ Say both: the agent, and the person it works for, with the company and departmen
   function names, ids, JSON, states or error codes. Give a command only when the person must run it.
 - **One thing at a time.** If you need a decision, ask one question with two or three options and
   say which one you recommend.
-- **Do not make the person wait or poll.** When something is still running, wait for it yourself
-  in the same turn and come back with the result.
+- **Do not make the person wait or poll.** When something is still running, never end with "ask me
+  again" or "I will tell you": start a wait in the background (Bash with `run_in_background`); you
+  are woken when it ends, and then you say what changed. The app skills give the wait loops.
 
 ## How to work
 

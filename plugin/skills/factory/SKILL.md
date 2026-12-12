@@ -215,10 +215,13 @@ stage as it goes (`deliveries-move`).
 ## Waiting: never tell the person to ask again
 
 Whatever waits on the executor or on a route (the next PRD question, the spec, a unit, the
-integration, a cut, a deploy) you wait for **yourself, in the same turn**, and show the result the
-moment it arrives. Never end the turn with "ask me again in a minute" or "tell me when to look":
-the person should not have to poll you. Run one blocking loop with the Bash tool (timeout 600000),
-checking every 15 s, at most about 9 minutes, then report:
+integration, a cut, a deploy) you wait for **yourself** and show the result the moment it arrives.
+Never end the turn with "ask me again", "I will tell you" or "tell me when to look" unless a wait
+is already running: you cannot speak again until something wakes you. So: run the wait loop with
+the Bash tool **in the background** (`run_in_background: true`). Claude Code wakes you when it ends;
+then show what changed in two lines and, if the delivery is still on its way, start the next
+background wait at once. Each loop checks every 15 s and ends when something changes (or after
+about 9 minutes, and then you simply start another). For example:
 
 ```bash
 # the next PRD question (or the end of the interview)
@@ -228,7 +231,15 @@ D=CTX-7; for i in $(seq 1 36); do
   sleep 15; done; echo "$r" | jq '.output | {state, pending}'
 ```
 
-The same shape for the rest: `deliveries-next-step` until `now` or `waiting` changes, a session until
+Between steps, wait on the whole delivery: end when `deliveries-next-step` changes its `now`,
+`waiting` or substate:
+
+```bash
+D=CTX-7; s(){ benkei app call --app factory deliveries-next-step "{\"delivery\":\"$D\"}" --json | jq -c '.output | [.deliveries[0].substate, .deliveries[0].units, [.now[]?.action], .waiting, .deliveries[0].waiting]'; }
+a=$(s); for i in $(seq 1 36); do sleep 15; b=$(s); [ "$a" != "$b" ] && break; done; echo "$b"
+```
+
+The same shape for the rest: a session until
 `sessions-refresh` leaves `queued`/`running`, a version until `versions-get` changes state. If the
 wait runs out, say what it is waiting for and start the next wait at once, without asking. While a
 question is open, show it with its options (an `AskUserQuestion` when there are options) and pass
