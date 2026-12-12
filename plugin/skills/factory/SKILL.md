@@ -70,6 +70,7 @@ Writes **inside Benkei** (say what you will run and wait for a yes, as the base 
 | | `deliveries-write` | `{delivery, prd?, spec?}` | new text for the PRD or the spec |
 | | `deliveries-move` | `{delivery, stage, lane?}` | stage `idea, prd, spec, building, review, done`: forward one at a time, back to any |
 | | `deliveries-plan` | `{delivery}` | starts the route `delivery-plan` for it (below) |
+| | `deliveries-build` | `{delivery}` | once the lane is chosen, starts `delivery-build-<lane>` (until the host chains it) |
 | | `deliveries-cancel` | `{delivery, reason?}` | cancels it and its work |
 | | `deliveries-archive` | `{delivery, reason, accepted, replacedBy?}` | only when its core task is gone (`TASK_STILL_THERE` otherwise: cancel) |
 | PRD and spec | `prd-start` | `{delivery, request?}` | the PRD interview (an executor job), with the request in the person's words |
@@ -145,7 +146,7 @@ benkei-host admin --as <person> --company <company> app factory <function> --fil
 ## Routes (processes)
 
 The pipeline runs as four strict routes (`apps/factory/docs/routes.md`); each execution is a task
-`factory-route-plan|build|release`. You start one only with `deliveries-plan`; there is no
+`factory-route-plan|build|release`. You start the plan with `deliveries-plan` and, once the lane is chosen and the plan route ended, the build with `deliveries-build` (the host does not chain them yet); there is no
 `<route>-start` function. You may `benkei routes advance <id>`; the host's worker advances them by
 itself, so you rarely need to.
 
@@ -211,6 +212,28 @@ stage as it goes (`deliveries-move`).
   the person. `INVALID_COMMIT`, `NOT_FAST_FORWARD`, `TAG_EXISTS`: tell the person; never force.
 - `REQUEST_NOT_ACCEPTED` (a person has not accepted it), `REQUEST_USED` (it is a delivery already).
 
+## Waiting: never tell the person to ask again
+
+Whatever waits on the executor or on a route (the next PRD question, the spec, a unit, the
+integration, a cut, a deploy) you wait for **yourself, in the same turn**, and show the result the
+moment it arrives. Never end the turn with "ask me again in a minute" or "tell me when to look":
+the person should not have to poll you. Run one blocking loop with the Bash tool (timeout 600000),
+checking every 15 s, at most about 9 minutes, then report:
+
+```bash
+# the next PRD question (or the end of the interview)
+D=CTX-7; for i in $(seq 1 36); do
+  r=$(benkei app call --app factory prd-interview "{\"delivery\":\"$D\"}" --json)
+  echo "$r" | jq -e '.output.pending.question // (.output.state != "asking" and .output.state != null | select(.)) // empty' >/dev/null && break
+  sleep 15; done; echo "$r" | jq '.output | {state, pending}'
+```
+
+The same shape for the rest: `deliveries-next-step` until `now` or `waiting` changes, a session until
+`sessions-refresh` leaves `queued`/`running`, a version until `versions-get` changes state. If the
+wait runs out, say what it is waiting for and start the next wait at once, without asking. While a
+question is open, show it with its options (an `AskUserQuestion` when there are options) and pass
+the answer word for word with `prd-answer`; then wait for the next question the same way.
+
 ## Recipes
 
 **"Change X on the website."** `targets-list` -> find the project (`projects-get`, `next`) ->
@@ -220,13 +243,16 @@ relay each question of `prd-interview` and pass the answer with `prd-answer` -> 
 `lane-ask` and tell the person the owner's task is open, with the `as-owner.ts` line.
 
 **Code it with the executor.** `subtasks-from-spec` (or `subtasks-create` per module, after a yes on
-title, module and spec) -> `subtasks-spec` -> `subtasks-launch` -> `sessions-refresh` when the person
-asks, or every minute or two while they wait, never in a tight loop -> `sessions-result` -> when
+title, module and spec) -> `subtasks-spec` -> `subtasks-launch` -> wait for each session as
+*Waiting* says (every 15 s, in the same turn) -> `sessions-result` -> when
 all are `done`, `deliveries-integrate` (with a yes), then follow its session the same way.
 
-**Release.** `versions-ask {"decision":"cut","target":"<key>"}` -> the owner closes the cut ->
-`versions-cut {"task":"<id>"}` -> `deployments-staging` -> the person looks; a change goes by
-`changes-request` -> `versions-ask` `prod` -> owner closes -> `deployments-prod` -> `main-promote`.
+**Release.** Start the route, do not call its steps: `benkei routes start factory release --key <target-key> --json`.
+The host advances it by itself (every minute); it opens the cut task for the owner, cuts, follows
+the build, deploys to staging, opens the OK to prod, deploys to prod and promotes `main`. You only
+relay the owner's two person tasks (`as-owner.ts` lines) and wait as *Waiting* says, reporting each
+step. By hand (`versions-ask`, `versions-cut`, `deployments-*`, `main-promote`) only if the route
+is stalled and the person says so.
 
 **Where is my delivery?** `deliveries-state`, then say stage, substate, blocked or not and who holds
 the open task. Say in each answer which delivery you are on and its stage.

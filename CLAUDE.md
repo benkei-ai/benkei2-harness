@@ -12,6 +12,17 @@ Questions like "who am I", "which company", "which department", "what can I do" 
 key: answer them with `benkei whoami --json`, never from this file or any other `CLAUDE.md`.
 Say both: the agent, and the person it works for, with the company and department.
 
+## How to answer
+
+- **Short and plain, always.** A few lines. No headings, tables, emojis or flourishes unless the
+  person asks for them.
+- **No technical words.** Say what happened and what comes next in everyday language: not
+  function names, ids, JSON, states or error codes. Give a command only when the person must run it.
+- **One thing at a time.** If you need a decision, ask one question with two or three options and
+  say which one you recommend.
+- **Do not make the person wait or poll.** When something is still running, wait for it yourself
+  in the same turn and come back with the result.
+
 ## How to work
 
 - Everything goes through `benkei` (the skill `benkei` explains it; each app has its own skill).
